@@ -19,7 +19,9 @@
 VkResult vk_ps4_compile_shader_module(VkPs4ShaderModule *mod, VkShaderStageFlagBits stage,
                                       const VkAllocationCallbacks *alloc,
                                       void **out_binary, size_t *out_binary_size,
-                                      GnmShaderMetadata *out_metadata);
+                                      GnmShaderMetadata *out_metadata,
+                                      const VkPipelineVertexInputStateCreateInfo *vi);
+uint64_t vk_ps4_vertex_input_hash(const VkPipelineVertexInputStateCreateInfo *vi);
 
 /* Forward declaration from vk_ps4_command.c */
 extern uint32_t vk_stencil_op_to_pm4(VkStencilOp op);
@@ -101,6 +103,7 @@ vk_ps4_CreateGraphicsPipelines(VkDevice device, VkPipelineCache pipelineCache,
                                 const VkGraphicsPipelineCreateInfo *pCreateInfos,
                                 const VkAllocationCallbacks *pAllocator,
                                 VkPipeline *pPipelines) {
+    VK_PS4_PROF(CREATE);
     VK_PS4_LOG_ENTRY();
     vk_ps4_log("CreateGraphicsPipelines: count=%u", createInfoCount);
 
@@ -180,6 +183,25 @@ vk_ps4_CreateGraphicsPipelines(VkDevice device, VkPipelineCache pipelineCache,
         }
         if (ci->pRasterizationState)
             pipe->rasterization_state = *ci->pRasterizationState;
+        if (ci->pVertexInputState) {
+            const VkPipelineVertexInputStateCreateInfo *dv = ci->pVertexInputState;
+            for (uint32_t q = 0; q < dv->vertexBindingDescriptionCount; q++)
+                vk_ps4_log("pipeline %p: binding %u stride %u rate %u", (void *)pipe,
+                           dv->pVertexBindingDescriptions[q].binding, dv->pVertexBindingDescriptions[q].stride,
+                           (unsigned)dv->pVertexBindingDescriptions[q].inputRate);
+            for (uint32_t q = 0; q < dv->vertexAttributeDescriptionCount; q++)
+                vk_ps4_log("pipeline %p: attr loc %u binding %u fmt %d offset %u", (void *)pipe,
+                           dv->pVertexAttributeDescriptions[q].location, dv->pVertexAttributeDescriptions[q].binding,
+                           (int)dv->pVertexAttributeDescriptions[q].format, dv->pVertexAttributeDescriptions[q].offset);
+        }
+        vk_ps4_log("pipeline %p: depth test=%d write=%d op=%d | cull=%d front=%d | ds=%p",
+                   (void *)pipe,
+                   ci->pDepthStencilState ? (int)ci->pDepthStencilState->depthTestEnable : -1,
+                   ci->pDepthStencilState ? (int)ci->pDepthStencilState->depthWriteEnable : -1,
+                   ci->pDepthStencilState ? (int)ci->pDepthStencilState->depthCompareOp : -1,
+                   ci->pRasterizationState ? (int)ci->pRasterizationState->cullMode : -1,
+                   ci->pRasterizationState ? (int)ci->pRasterizationState->frontFace : -1,
+                   (const void *)ci->pDepthStencilState);
         if (ci->pColorBlendState) {
             pipe->color_blend_state = *ci->pColorBlendState;
             pipe->has_blend_state = true;
@@ -283,8 +305,31 @@ vk_ps4_CreateGraphicsPipelines(VkDevice device, VkPipelineCache pipelineCache,
                     S_028434_STENCILWRITEMASK_BF(ds->back.writeMask);
             }
         }
-        if (ci->pViewportState)
-            pipe->viewport_state = *ci->pViewportState;
+        if (ci->pViewportState) {
+            const VkPipelineViewportStateCreateInfo *vs = ci->pViewportState;
+            pipe->viewport_state = *vs;
+            bool dyn_vp = false, dyn_sc = false;
+            if (ci->pDynamicState) {
+                for (uint32_t d = 0; d < ci->pDynamicState->dynamicStateCount; d++) {
+                    VkDynamicState ds = ci->pDynamicState->pDynamicStates[d];
+                    if (ds == VK_DYNAMIC_STATE_VIEWPORT || ds == VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT) dyn_vp = true;
+                    if (ds == VK_DYNAMIC_STATE_SCISSOR || ds == VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT) dyn_sc = true;
+                }
+            }
+            if (!dyn_vp && vs->viewportCount && vs->pViewports) {
+                pipe->static_viewport = vs->pViewports[0];
+                pipe->has_static_viewport = true;
+            }
+            if (!dyn_sc && vs->scissorCount && vs->pScissors) {
+                pipe->static_scissor = vs->pScissors[0];
+                pipe->has_static_scissor = true;
+            }
+        }
+        if (ci->pDynamicState) {
+            for (uint32_t d = 0; d < ci->pDynamicState->dynamicStateCount; d++)
+                if (ci->pDynamicState->pDynamicStates[d] == VK_DYNAMIC_STATE_LINE_WIDTH)
+                    pipe->dyn_line_width = true;
+        }
         if (ci->pMultisampleState)
             pipe->multisample_state = *ci->pMultisampleState;
 
@@ -306,6 +351,8 @@ vk_ps4_CreateGraphicsPipelines(VkDevice device, VkPipelineCache pipelineCache,
             if (pipelineCache && mod->binary && mod->binary_size > 0) {
                 cache_hash = vk_ps4_pipeline_cache_hash(mod->binary, mod->binary_size,
                                                         (uint32_t)stage->stage);
+                if (stage->stage == VK_SHADER_STAGE_VERTEX_BIT)
+                    cache_hash ^= vk_ps4_vertex_input_hash(ci->pVertexInputState);
                 cached_binary = vk_ps4_pipeline_cache_lookup(pipelineCache, cache_hash,
                                                              (uint32_t)stage->stage,
                                                              &cached_size);
@@ -320,11 +367,13 @@ vk_ps4_CreateGraphicsPipelines(VkDevice device, VkPipelineCache pipelineCache,
                     binary_size = cached_size;
                     /* Parse metadata from the cached binary */
                     sceGnmShaderBinaryGetMetadata(binary, binary_size, &metadata);
+                vk_ps4_place_shader_code(&metadata, binary, binary_size);
                 }
             } else {
                 /* Cache miss — compile the shader */
                 VkResult vr = vk_ps4_compile_shader_module(
-                    mod, stage->stage, alloc, &binary, &binary_size, &metadata
+                    mod, stage->stage, alloc, &binary, &binary_size, &metadata,
+                    stage->stage == VK_SHADER_STAGE_VERTEX_BIT ? ci->pVertexInputState : NULL
                 );
                 if (vr != VK_SUCCESS) {
                     if (binary && binary != mod->binary) {
@@ -399,6 +448,14 @@ vk_ps4_CreateGraphicsPipelines(VkDevice device, VkPipelineCache pipelineCache,
                             memcpy(pipe->vs_input_semantics, semantics, nsemantics * sizeof(GnmVertexInputSemantic));
                             pipe->vs_input_semantic_count = nsemantics;
                         }
+                        /* Extract vertex export semantics for SPI_PS_INPUT_CNTL */
+                        uint32_t nexports = vs->numexportsemantics;
+                        if (nexports > 32) nexports = 32;
+                        const GnmVertexExportSemantic *exports = sceGnmVsShaderExportSemanticTable(vs);
+                        if (exports && nexports > 0) {
+                            memcpy(pipe->vs_export_semantics, exports, nexports * sizeof(GnmVertexExportSemantic));
+                            pipe->vs_export_semantic_count = nexports;
+                        }
                     }
                     pipe->vs_module = mod;
                     vs_found = true;
@@ -418,6 +475,13 @@ vk_ps4_CreateGraphicsPipelines(VkDevice device, VkPipelineCache pipelineCache,
                     pipe->fs_module = mod;
                     ps_found = true;
                     pipe->has_ps = true;
+                    uint32_t npsinputs = ps->numinputsemantics;
+                    if (npsinputs > 32) npsinputs = 32;
+                    const GnmPixelInputSemantic *psinputs = sceGnmPsShaderInputSemanticTable(ps);
+                    if (psinputs && npsinputs > 0) {
+                        memcpy(pipe->ps_input_semantics, psinputs, npsinputs * sizeof(GnmPixelInputSemantic));
+                        pipe->ps_input_semantic_count = npsinputs;
+                    }
                     if (slots && nslots > 0) {
                         memcpy(pipe->ps_input_usage_slots, slots, nslots * sizeof(GnmInputUsageSlot));
                         pipe->ps_input_usage_slot_count = nslots;
@@ -488,6 +552,13 @@ vk_ps4_CreateGraphicsPipelines(VkDevice device, VkPipelineCache pipelineCache,
                         if (metadata.shadercode) {
                             sceGnmVsRegsSetAddress(&pipe->vs_regs,
                                 (void *)metadata.shadercode);
+                        }
+                        uint32_t nexports = vs->numexportsemantics;
+                        if (nexports > 32) nexports = 32;
+                        const GnmVertexExportSemantic *exports = sceGnmVsShaderExportSemanticTable(vs);
+                        if (exports && nexports > 0) {
+                            memcpy(pipe->vs_export_semantics, exports, nexports * sizeof(GnmVertexExportSemantic));
+                            pipe->vs_export_semantic_count = nexports;
                         }
                     }
                     pipe->tes_module = mod;
@@ -614,6 +685,17 @@ vk_ps4_CreateGraphicsPipelines(VkDevice device, VkPipelineCache pipelineCache,
             }
         }
         skip_fetch_shader: ;
+        /* psbc vertex shaders without a fetch-shader prolog load their
+         * attributes themselves from the vertex buffer table (one V# per
+         * binding), so the table still has to be bound. */
+        if (!pipe->has_vb_table_slot) {
+            for (uint32_t s = 0; s < pipe->vs_input_usage_slot_count; s++) {
+                if (pipe->vs_input_usage_slots[s].usagetype == GNM_SHINPUTUSAGE_PTR_VERTEXBUFFERTABLE) {
+                    pipe->vertex_buffer_table_slot = pipe->vs_input_usage_slots[s].startregister;
+                    pipe->has_vb_table_slot = true;
+                }
+            }
+        }
 
         /* Extract push constant inline register mapping from input usage slots.
          * psbc emits IMM_ALUFLOATCONST slots for each inlined push constant
@@ -712,10 +794,11 @@ vk_ps4_CreateComputePipelines(VkDevice device, VkPipelineCache pipelineCache,
                 memcpy(binary, cached_binary, cached_size);
                 binary_size = cached_size;
                 sceGnmShaderBinaryGetMetadata(binary, binary_size, &metadata);
+                vk_ps4_place_shader_code(&metadata, binary, binary_size);
             }
         } else {
             VkResult vr = vk_ps4_compile_shader_module(
-                mod, ci->stage.stage, alloc, &binary, &binary_size, &metadata
+                mod, ci->stage.stage, alloc, &binary, &binary_size, &metadata, NULL
             );
             if (vr != VK_SUCCESS) {
                 if (binary && binary != mod->binary) {
@@ -1000,6 +1083,42 @@ vk_ps4_DestroyDescriptorSetLayout(VkDevice device, VkDescriptorSetLayout setLayo
 
 /* === Descriptor pool / set (Phase 2 — minimal stubs for Phase 1) === */
 
+static void vk_ps4_set_unlink(VkPs4DescriptorSet *set) {
+    VkPs4DescriptorPool *pool = set->pool;
+    if (!pool) return;
+    if (set->pool_prev) set->pool_prev->pool_next = set->pool_next;
+    else if (pool->live_head == set) pool->live_head = set->pool_next;
+    if (set->pool_next) set->pool_next->pool_prev = set->pool_prev;
+    set->pool_prev = set->pool_next = NULL;
+}
+
+static void vk_ps4_set_free_bindings(VkPs4DescriptorSet *set, const VkAllocationCallbacks *alloc) {
+    for (uint32_t b = 0; b < set->binding_count; b++) {
+        if (set->bindings[b].buffers) vk_ps4_free(alloc, set->bindings[b].buffers);
+        if (set->bindings[b].textures) vk_ps4_free(alloc, set->bindings[b].textures);
+        if (set->bindings[b].samplers) vk_ps4_free(alloc, set->bindings[b].samplers);
+        set->bindings[b].buffers = NULL;
+        set->bindings[b].textures = NULL;
+        set->bindings[b].samplers = NULL;
+    }
+}
+
+/* Return every live set of the pool to its free list (or the allocator). */
+static void vk_ps4_pool_reclaim_live(VkPs4DescriptorPool *pool, const VkAllocationCallbacks *alloc) {
+    VkPs4DescriptorSet *set = pool->live_head;
+    while (set) {
+        VkPs4DescriptorSet *next = set->pool_next;
+        vk_ps4_set_free_bindings(set, alloc);
+        set->pool_prev = set->pool_next = NULL;
+        if (pool->free_count < VK_PS4_MAX_POOLED_SETS)
+            pool->free_list[pool->free_count++] = set;
+        else
+            vk_ps4_free(alloc, set);
+        set = next;
+    }
+    pool->live_head = NULL;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 vk_ps4_CreateDescriptorPool(VkDevice device, const VkDescriptorPoolCreateInfo *pCreateInfo,
                             const VkAllocationCallbacks *pAllocator, VkDescriptorPool *pDescriptorPool) {
@@ -1024,6 +1143,7 @@ vk_ps4_DestroyDescriptorPool(VkDevice device, VkDescriptorPool descriptorPool, c
     VkPs4Device *dev = (VkPs4Device *)device;
     VkPs4DescriptorPool *pool = (VkPs4DescriptorPool *)descriptorPool;
     const VkAllocationCallbacks *alloc = pAllocator ? pAllocator : &dev->allocator;
+    vk_ps4_pool_reclaim_live(pool, &dev->allocator);
     /* Free all descriptor sets in the free list */
     for (uint32_t i = 0; i < pool->free_count; i++) {
         if (pool->free_list[i]) vk_ps4_free(alloc, pool->free_list[i]);
@@ -1035,6 +1155,7 @@ vk_ps4_DestroyDescriptorPool(VkDevice device, VkDescriptorPool descriptorPool, c
 VKAPI_ATTR VkResult VKAPI_CALL
 vk_ps4_AllocateDescriptorSets(VkDevice device, const VkDescriptorSetAllocateInfo *pAllocateInfo,
                               VkDescriptorSet *pDescriptorSets) {
+    VK_PS4_PROF(DESC);
     if (!device || !pAllocateInfo || !pDescriptorSets) {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -1109,7 +1230,13 @@ vk_ps4_AllocateDescriptorSets(VkDevice device, const VkDescriptorSetAllocateInfo
             }
         }
 
-        if (pool) pool->sets_allocated++;
+        if (pool) {
+            pool->sets_allocated++;
+            set->pool_prev = NULL;
+            set->pool_next = pool->live_head;
+            if (pool->live_head) pool->live_head->pool_prev = set;
+            pool->live_head = set;
+        }
         pDescriptorSets[i] = (VkDescriptorSet)set;
     }
     return VK_SUCCESS;
@@ -1125,12 +1252,8 @@ vk_ps4_FreeDescriptorSets(VkDevice device, VkDescriptorPool descriptorPool,
     for (uint32_t i = 0; i < descriptorSetCount; i++) {
         if (!pDescriptorSets[i]) continue;
         VkPs4DescriptorSet *set = (VkPs4DescriptorSet *)pDescriptorSets[i];
-        /* Free binding resource arrays */
-        for (uint32_t b = 0; b < set->binding_count; b++) {
-            if (set->bindings[b].buffers) vk_ps4_free(alloc, set->bindings[b].buffers);
-            if (set->bindings[b].textures) vk_ps4_free(alloc, set->bindings[b].textures);
-            if (set->bindings[b].samplers) vk_ps4_free(alloc, set->bindings[b].samplers);
-        }
+        vk_ps4_set_unlink(set);
+        vk_ps4_set_free_bindings(set, alloc);
         /* Add to the pool's free list for reuse, or free if pool is full */
         if (pool && pool->free_count < VK_PS4_MAX_POOLED_SETS) {
             pool->free_list[pool->free_count++] = set;
@@ -1146,20 +1269,17 @@ vk_ps4_FreeDescriptorSets(VkDevice device, VkDescriptorPool descriptorPool,
 
 VKAPI_ATTR VkResult VKAPI_CALL
 vk_ps4_ResetDescriptorPool(VkDevice device, VkDescriptorPool descriptorPool, VkDescriptorPoolResetFlags flags) {
+    VK_PS4_PROF(DESC);
     (void)flags;
     if (!device || !descriptorPool) return VK_ERROR_INITIALIZATION_FAILED;
     VkPs4Device *dev = (VkPs4Device *)device;
     const VkAllocationCallbacks *alloc = &dev->allocator;
     VkPs4DescriptorPool *pool = (VkPs4DescriptorPool *)descriptorPool;
 
-    /* Free all descriptor sets in the free list */
-    for (uint32_t i = 0; i < pool->free_count; i++) {
-        if (pool->free_list[i]) {
-            vk_ps4_free(alloc, pool->free_list[i]);
-            pool->free_list[i] = NULL;
-        }
-    }
-    pool->free_count = 0;
+    /* Reclaim every set allocated from the pool (apps such as bgfx reset
+     * the pool each frame instead of freeing sets).  Keep them on the free
+     * list so the next frame's allocations do not hit malloc. */
+    vk_ps4_pool_reclaim_live(pool, alloc);
     pool->sets_allocated = 0;
     pool->sets_freed = 0;
     return VK_SUCCESS;

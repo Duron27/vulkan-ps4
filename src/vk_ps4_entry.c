@@ -153,30 +153,147 @@ vk_icdEnumerateInstanceLayerProperties(
 
 /* === Allocator helpers === */
 
+#if defined(__ORBIS__) || defined(__PS4__)
+#include <pthread.h>
+#define VK_PS4_ORBIS_ONION_POOL 1
+#define VK_PS4_ONION_POOL_BYTES (64ULL * 1024ULL * 1024ULL)
+
+typedef struct VkPs4OnionBlock {
+    size_t size; /* total block bytes including header & padding */
+    int used;
+    struct VkPs4OnionBlock *prev;
+    struct VkPs4OnionBlock *next;
+} VkPs4OnionBlock;
+
+static pthread_mutex_t g_onion_mtx = PTHREAD_MUTEX_INITIALIZER;
+static GnmDirectMemory g_onion_mem;
+static uint8_t *g_onion_base = NULL;
+static size_t g_onion_size = 0;
+static VkPs4OnionBlock *g_onion_head = NULL;
+
+static void vk_ps4_onion_init_locked(void) {
+    if (g_onion_base) return;
+    GnmError err = sceGnmDirectMemoryAllocate(
+        &g_onion_mem, VK_PS4_ONION_POOL_BYTES, 64 * 1024,
+        0 /* WB_ONION */, GNM_PROT_CPU_GPU_RW
+    );
+    if (err != GNM_ERROR_OK || !g_onion_mem.mapped) {
+        vk_ps4_log("onion_pool: DirectMemoryAllocate FAILED: %d", (int)err);
+        return;
+    }
+    g_onion_base = (uint8_t *)g_onion_mem.mapped;
+    g_onion_size = (size_t)g_onion_mem.size;
+    g_onion_head = (VkPs4OnionBlock *)g_onion_base;
+    g_onion_head->size = g_onion_size;
+    g_onion_head->used = 0;
+    g_onion_head->prev = NULL;
+    g_onion_head->next = NULL;
+    vk_ps4_log("onion_pool: allocated %llu bytes at %p",
+               (unsigned long long)g_onion_size, (void *)g_onion_base);
+}
+
+/* High 32 bits of the onion pool.  Shaders take 32-bit pointers to tables
+ * built in command buffers (onion memory), so the whole pool must sit
+ * inside one 4 GB window. */
+uint32_t vk_ps4_onion_address32_hi(void) {
+    pthread_mutex_lock(&g_onion_mtx);
+    vk_ps4_onion_init_locked();
+    pthread_mutex_unlock(&g_onion_mtx);
+    uint64_t lo = (uint64_t)(uintptr_t)g_onion_base;
+    uint64_t hi = lo + g_onion_size - 1;
+    if ((lo >> 32) != (hi >> 32))
+        vk_ps4_log("onion_pool: %p..%p crosses a 4 GB boundary; 32-bit table pointers will break",
+                   (void *)(uintptr_t)lo, (void *)(uintptr_t)hi);
+    return (uint32_t)(lo >> 32);
+}
+
+static void *vk_ps4_onion_alloc(size_t size, size_t alignment) {
+    if (size == 0) size = 1;
+    if (alignment < 256) alignment = 256;
+    if ((alignment & (alignment - 1)) != 0) {
+        size_t a = 256;
+        while (a < alignment) a <<= 1;
+        alignment = a;
+    }
+    pthread_mutex_lock(&g_onion_mtx);
+    vk_ps4_onion_init_locked();
+    if (!g_onion_head) {
+        pthread_mutex_unlock(&g_onion_mtx);
+        return NULL;
+    }
+    for (VkPs4OnionBlock *b = g_onion_head; b; b = b->next) {
+        if (b->used) continue;
+        uintptr_t blk_start = (uintptr_t)b;
+        uintptr_t payload = (blk_start + sizeof(VkPs4OnionBlock) + sizeof(void *) + alignment - 1)
+                            & ~(uintptr_t)(alignment - 1);
+        size_t needed = (size_t)((payload - blk_start) + size);
+        needed = (needed + 255u) & ~(size_t)255u;
+        if (b->size < needed) continue;
+        size_t rem = b->size - needed;
+        if (rem >= 512) {
+            VkPs4OnionBlock *nb = (VkPs4OnionBlock *)((uint8_t *)b + needed);
+            nb->size = rem;
+            nb->used = 0;
+            nb->prev = b;
+            nb->next = b->next;
+            if (nb->next) nb->next->prev = nb;
+            b->next = nb;
+            b->size = needed;
+        }
+        b->used = 1;
+        ((VkPs4OnionBlock **)payload)[-1] = b;
+        pthread_mutex_unlock(&g_onion_mtx);
+        return (void *)payload;
+    }
+    pthread_mutex_unlock(&g_onion_mtx);
+    vk_ps4_log("onion_pool: OOM for size=%zu align=%zu", size, alignment);
+    return NULL;
+}
+
+static int vk_ps4_onion_free(void *ptr) {
+    uintptr_t p = (uintptr_t)ptr;
+    uintptr_t base = (uintptr_t)g_onion_base;
+    if (!base || p < base || p >= base + g_onion_size) return 0;
+    pthread_mutex_lock(&g_onion_mtx);
+    VkPs4OnionBlock *b = ((VkPs4OnionBlock **)ptr)[-1];
+    b->used = 0;
+    if (b->next && !b->next->used) {
+        VkPs4OnionBlock *n = b->next;
+        b->size += n->size;
+        b->next = n->next;
+        if (b->next) b->next->prev = b;
+    }
+    if (b->prev && !b->prev->used) {
+        VkPs4OnionBlock *pr = b->prev;
+        pr->size += b->size;
+        pr->next = b->next;
+        if (pr->next) pr->next->prev = pr;
+    }
+    pthread_mutex_unlock(&g_onion_mtx);
+    return 1;
+}
+#endif
+
 void *vk_ps4_alloc(const VkAllocationCallbacks *alloc, size_t size, size_t alignment) {
-    if (alloc && alloc->pfnAllocation) {
-        return alloc->pfnAllocation(alloc->pUserData, size, alignment, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
-    }
-    /* Default: aligned alloc */
-#if defined(_MSC_VER)
-    if (alignment <= sizeof(void *)) {
-        return malloc(size);
-    }
-    return _aligned_malloc(size, alignment);
-#elif defined(__ORBIS__) || defined(__PS4__)
-    /* PS4 FreeBSD-based kernel doesn't expose posix_memalign.
-     * Always over-allocate and align manually, storing the raw
-     * pointer immediately before the aligned address so vk_ps4_free
-     * can recover it. This ensures a consistent free path regardless
-     * of alignment size. */
-    if (alignment < sizeof(void *)) {
-        alignment = sizeof(void *);
-    }
+#if defined(__ORBIS__) || defined(__PS4__)
+    (void)alloc;
+    void *gpu_ptr = vk_ps4_onion_alloc(size, alignment);
+    if (gpu_ptr) return gpu_ptr;
+    if (alignment < sizeof(void *)) alignment = sizeof(void *);
     void *raw = malloc(size + alignment + sizeof(void *));
     if (!raw) return NULL;
     uintptr_t addr = ((uintptr_t)raw + sizeof(void *) + alignment - 1) & ~(uintptr_t)(alignment - 1);
     ((void **)addr)[-1] = raw;
     return (void *)addr;
+#else
+    if (alloc && alloc->pfnAllocation) {
+        return alloc->pfnAllocation(alloc->pUserData, size, alignment, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+    }
+#if defined(_MSC_VER)
+    if (alignment <= sizeof(void *)) {
+        return malloc(size);
+    }
+    return _aligned_malloc(size, alignment);
 #else
     if (alignment <= sizeof(void *)) {
         return malloc(size);
@@ -186,6 +303,7 @@ void *vk_ps4_alloc(const VkAllocationCallbacks *alloc, size_t size, size_t align
         return NULL;
     }
     return ptr;
+#endif
 #endif
 }
 
@@ -201,16 +319,19 @@ void vk_ps4_free(const VkAllocationCallbacks *alloc, void *ptr) {
     if (!ptr) {
         return;
     }
+#if defined(__ORBIS__) || defined(__PS4__)
+    (void)alloc;
+    if (vk_ps4_onion_free(ptr)) return;
+    free(((void **)ptr)[-1]);
+#else
     if (alloc && alloc->pfnFree) {
         alloc->pfnFree(alloc->pUserData, ptr);
         return;
     }
 #if defined(_MSC_VER)
     _aligned_free(ptr);
-#elif defined(__ORBIS__) || defined(__PS4__)
-    /* Recover the original malloc pointer stored before the aligned address. */
-    free(((void **)ptr)[-1]);
 #else
     free(ptr);
+#endif
 #endif
 }

@@ -1,3 +1,4 @@
+#include <stdio.h>
 /*
  * vk_ps4_swapchain.c — VkSwapchainKHR implementation via GnmVideoOut.
  *
@@ -50,6 +51,21 @@ vk_ps4_CreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR *pCrea
         height = GNM_VIDEO_OUT_DEFAULT_HEIGHT;
     }
     sceGnmVideoOutInitDefaultCreateInfo(&vo_info, width, height);
+    /* Scan out in the swapchain's byte order.  The default (A8B8G8R8) reads
+     * the buffer as R,G,B,A bytes; a B8G8R8A8 swapchain needs A8R8G8B8 or red
+     * and blue come out swapped on the TV.  Both are 8-bit "sRGB" video-out
+     * formats, i.e. the bytes are shown as they are (no conversion). */
+    switch (pCreateInfo->imageFormat) {
+    case VK_FORMAT_B8G8R8A8_UNORM:
+    case VK_FORMAT_B8G8R8A8_SRGB:
+        vo_info.pixel_format = (int32_t)GNM_VIDEO_OUT_PIXEL_FORMAT_A8R8G8B8_SRGB;
+        break;
+    default:
+        vo_info.pixel_format = (int32_t)GNM_VIDEO_OUT_PIXEL_FORMAT_A8B8G8R8_SRGB;
+        break;
+    }
+    vk_ps4_log("CreateSwapchainKHR: imageFormat=%d -> videoout pixel format 0x%08x",
+               (int)pCreateInfo->imageFormat, (unsigned)vo_info.pixel_format);
 
     /* Set number of buffers from swapchain create info */
     vo_info.numbuffers = pCreateInfo->minImageCount;
@@ -65,6 +81,15 @@ vk_ps4_CreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR *pCrea
     vk_ps4_log("CreateSwapchainKHR: VideoOutOpen %ux%u buffers=%u",
                width, height, vo_info.numbuffers);
     GnmError err = sceGnmVideoOutOpen(&sc->video_out, &vo_info);
+#ifdef __ORBIS__
+    {
+        extern int32_t sceGnmPlatGetBufferLabelAddress(int32_t, uint64_t *);
+        uint64_t la = 0;
+        if (err == GNM_ERROR_OK) sceGnmPlatGetBufferLabelAddress(sc->video_out.handle, &la);
+        g_vkps4_dbg_vo_labels = la;
+        vk_ps4_dbg_dump_vo_labels("swapchain created");
+    }
+#endif
     if (err != GNM_ERROR_OK) {
         vk_ps4_log("CreateSwapchainKHR: VideoOutOpen FAILED: %d", (int)err);
         vk_ps4_free(alloc, sc);
@@ -187,10 +212,13 @@ vk_ps4_GetSwapchainImagesKHR(VkDevice device, VkSwapchainKHR swapchain,
 VKAPI_ATTR VkResult VKAPI_CALL
 vk_ps4_AcquireNextImageKHR(VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout,
                            VkSemaphore semaphore, VkFence fence, uint32_t *pImageIndex) {
+    VK_PS4_PROF(ACQUIRE);
     if (!swapchain || !pImageIndex) {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     VkPs4Swapchain *sc = (VkPs4Swapchain *)swapchain;
+    VK_PS4_TRACE_N(10, "AcquireNextImage: timeout=%llu sem=%p fence=%p",
+                   (unsigned long long)timeout, (void *)semaphore, (void *)fence);
     if (sc->image_count == 0) {
         return VK_ERROR_SURFACE_LOST_KHR;
     }
@@ -308,8 +336,11 @@ vk_ps4_AcquireNextImageKHR(VkDevice device, VkSwapchainKHR swapchain, uint64_t t
     return VK_SUCCESS;
 }
 
+unsigned vk_ps4_dbg_frame;
+
 VKAPI_ATTR VkResult VKAPI_CALL
 vk_ps4_QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pPresentInfo) {
+    VK_PS4_PROF(PRESENT);
     if (!queue || !pPresentInfo) {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -322,11 +353,28 @@ vk_ps4_QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pPresentInfo) {
      * signaled synchronously by QueueSubmit, so we just reset them.
      * On Orbis, the GPU-side WaitMem in QueueSubmit ensures the GPU
      * has completed the semaphore's signaling work before we present. */
+    /* The flip is a CPU call, so wait here for the rendering behind each
+     * semaphore to finish first.  Flipping early showed unfinished frames
+     * and set the buffer's VideoOut label to "displayed" while the GPU was
+     * still queued to wait for that same label to clear (WaitUntilSafeFor
+     * Rendering) -> the GPU hung on the second frame. */
     for (uint32_t s = 0; s < pPresentInfo->waitSemaphoreCount; s++) {
         VkPs4Semaphore *sem = (VkPs4Semaphore *)pPresentInfo->pWaitSemaphores[s];
-        if (sem) {
-            sem->signaled = false;
+        if (!sem) continue;
+        if (!sem->signaled && sem->label) {
+            const uint64_t t0 = vk_ps4_now_ns();
+            bool warned = false;
+            while (*sem->label != sem->signal_value) {
+                if (!warned && vk_ps4_now_ns() - t0 > 2000000000ull) {
+                    vk_ps4_log("QueuePresent: render semaphore %p label@%p not signaled after 2s (label=%u want=%u)",
+                               (void *)sem, (void *)sem->label, *sem->label, sem->signal_value);
+                    vk_ps4_dbg_dump_vo_labels("present stall");
+                    warned = true;
+                }
+                vk_ps4_sleep_us(50);
+            }
         }
+        sem->signaled = false;
     }
 
     /* Submit flip for each swapchain.  After the flip completes
@@ -342,12 +390,54 @@ vk_ps4_QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pPresentInfo) {
         if (image_index < sc->image_count) {
             vk_ps4_log("QueuePresent: flip img=%u frame=%lld",
                        image_index, (long long)sc->video_out.frame);
-            sceGnmVideoOutSubmitFlipAndWait(
+            {   /* DEBUG: what is actually in the buffer we are about to show? */
+                static unsigned dbg_px;
+                if (!vk_ps4_log_quiet && (dbg_px++ < 4 || dbg_px % 90 == 45)) {
+                    const volatile uint32_t *px = (const volatile uint32_t *)
+                        sceGnmVideoOutGetBuffer(&sc->video_out, image_index);
+                    uint32_t w = sc->video_out.pitch, h = sc->video_out.height;
+                    if (px)
+                        vk_ps4_log("DBG present img=%u buf=%p rtbase=%p px[0]=%08x px[mid]=%08x px[last]=%08x",
+                                   image_index, (const void *)px,
+                                   sceGnmRtGetBaseAddr(&sc->images[image_index].gnm_rt),
+                                   px[0], px[(h / 2) * w + w / 2], px[(uint64_t)w * h - 1]);
+                }
+            }
+            {   /* DEBUG: save two consecutive presented frames for inspection */
+                static unsigned dbg_shot;
+                dbg_shot++;
+                vk_ps4_dbg_frame = dbg_shot;
+                /* After the frame grabs, stop per-frame logging and cb dumps so
+                 * they do not distort FPS (touch /data/vkps4_verbose to keep). */
+                if (dbg_shot == 205) {
+                    FILE *v = fopen("/data/vkps4_verbose", "rb");
+                    if (v) fclose(v); else vk_ps4_log_quiet = 1;
+                }
+                if (vk_ps4_debug_enabled &&
+                    (dbg_shot == 200 || dbg_shot == 201 || dbg_shot == 900 || dbg_shot == 1800)) {
+                    const void *buf = sceGnmVideoOutGetBuffer(&sc->video_out, image_index);
+                    char path[64];
+                    snprintf(path, sizeof(path), "/data/vkps4_frame_%u.raw", dbg_shot);
+                    FILE *f = buf ? fopen(path, "wb") : NULL;
+                    if (f) {
+                        fwrite(buf, 4, (size_t)sc->video_out.pitch * sc->video_out.height, f);
+                        fclose(f);
+                        vk_ps4_log("DBG saved %s (%ux%u pitch %u)", path, sc->video_out.width,
+                                   sc->video_out.height, sc->video_out.pitch);
+                    }
+                }
+            }
+            GnmError flip_err = sceGnmVideoOutSubmitFlipAndWait(
                 &sc->video_out, image_index, (int64_t)sc->video_out.frame,
                 GNM_VIDEO_OUT_FLIP_VSYNC
             );
+            if (flip_err != GNM_ERROR_OK)
+                vk_ps4_log("QueuePresent: SubmitFlip FAILED 0x%08x (img=%u handle=%d)",
+                           (unsigned)flip_err, image_index, sc->video_out.handle);
             sc->video_out.frame++;
             vk_ps4_log_raw("QueuePresent: flip done");
+            vk_ps4_dbg_dump_vo_labels("after flip");
+            vk_ps4_prof_frame();
             /* The flip is complete — the display engine is done
              * with the buffer.  Clear the in-flight tracking so
              * AcquireNextImageKHR can reclaim this image. */
@@ -355,6 +445,10 @@ vk_ps4_QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pPresentInfo) {
             sc->image_fences[image_index] = NULL;
         }
     }
+
+    /* The system kills a suspended app that has not called SubmitDone
+     * recently (GPU_FAULT_SUBMITDONE_TIMEOUT_IN_SUSPEND); once per present. */
+    sceGnmSubmitDone();
 
     /* Signal semaphores (Vulkan 1.1+ via VkPresentTimesInfoGOOGLE etc.
      * Vulkan 1.0 VkPresentInfoKHR has no signal semaphores) */

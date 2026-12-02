@@ -53,6 +53,15 @@ void vk_ps4_log_open(const char *path);
 void vk_ps4_log_close(void);
 /* Printf-style breadcrumb.  Flushes after every write so logs survive crashes. */
 void vk_ps4_log(const char *fmt, ...);
+#define VK_PS4_TRACE_N(n, ...) do { static unsigned _c; if (_c++ < (n)) vk_ps4_log(__VA_ARGS__); } while (0)
+/* Last GPU copy recorded (debug): checked when a fence wait stalls. */
+extern volatile uint64_t g_vkps4_dbg_copy[6];
+/* VideoOut buffer-label area (debug): dumped on present and on stalls. */
+extern volatile uint64_t g_vkps4_dbg_vo_labels;
+void vk_ps4_dbg_dump_vo_labels(const char *where);
+uint64_t vk_ps4_now_ns(void);
+uint32_t vk_ps4_onion_address32_hi(void);
+void vk_ps4_sleep_us(uint32_t us); /* first src,dst,size; last src,dst,size */
 /* Single-string breadcrumb (no varargs overhead). */
 void vk_ps4_log_raw(const char *msg);
 bool vk_ps4_log_is_open(void);
@@ -172,8 +181,12 @@ struct VkPs4Device {
          * for fence/semaphore signaling.  Reused across submits — only one
          * submit is in flight at a time because QueueSubmit is serialized. */
     GnmDirectMemory gnm_epilogue_mem;
-    uint32_t *gnm_epilogue_cmd;
-    uint32_t gnm_epilogue_cmd_dwords;
+    uint32_t *gnm_epilogue_cmd;          /* ring base */
+    uint32_t gnm_epilogue_cmd_dwords;    /* dwords per slot */
+    uint32_t gnm_epilogue_slots;         /* slots in the ring */
+    uint32_t gnm_epilogue_next;          /* next slot to hand out */
+    uint32_t *gnm_epilogue_cur;          /* slot the last emit wrote */
+    volatile uint32_t *gnm_idle_label;   /* QueueWaitIdle label (own slot) */
     /* Embedded clear pixel shader for tiled RT clears.
      * The clear PS outputs a UBO vec4 to MRT0, enabling draw-based
      * clears on tiled surfaces where FillMemory doesn't work.
@@ -226,6 +239,7 @@ struct VkPs4CommandBuffer {
     VkCommandBufferLevel level;
     /* GNM command buffer — the actual PM4 packet storage */
     GnmCommandBuffer gnm_cmd;
+    bool dma_dirty;            /* CP DMA wrote memory since the last cache invalidate */
     uint32_t *pm4_buffer;      /* backing store */
     uint32_t pm4_buffer_size;  /* in dwords */
     uint32_t pm4_used;         /* in dwords */
@@ -493,6 +507,12 @@ struct VkPs4Pipeline {
     bool has_blend_state;
     VkPipelineDepthStencilStateCreateInfo depth_stencil_state;
     VkPipelineViewportStateCreateInfo viewport_state;
+    /* Static (non-dynamic) viewport 0 / scissor 0, applied at bind time.
+     * viewport_state above is a shallow copy whose pointers dangle. */
+    bool has_static_viewport, has_static_scissor;
+    bool dyn_line_width;               /* VK_DYNAMIC_STATE_LINE_WIDTH set */
+    VkViewport static_viewport;
+    VkRect2D static_scissor;
     VkPipelineMultisampleStateCreateInfo multisample_state;
     /* Fetch shader (generated from vertex input) */
     void *fetch_shader;
@@ -515,6 +535,11 @@ struct VkPs4Pipeline {
     /* Vertex input semantics extracted from VS shader binary */
     GnmVertexInputSemantic vs_input_semantics[VK_PS4_MAX_INPUT_USAGE_SLOTS];
     uint32_t vs_input_semantic_count;
+    /* VS export and PS input semantics for SPI_PS_INPUT_CNTL mapping */
+    GnmVertexExportSemantic vs_export_semantics[32];
+    uint32_t vs_export_semantic_count;
+    GnmPixelInputSemantic ps_input_semantics[32];
+    uint32_t ps_input_semantic_count;
     /* Push constant inline register mapping — extracted from
      * IMM_ALUFLOATCONST input usage slots emitted by psbc.
      * Each entry maps a push constant dword index to a user-data
@@ -577,6 +602,9 @@ struct VkPs4DescriptorPool {
 #define VK_PS4_MAX_POOLED_SETS 256
     VkPs4DescriptorSet *free_list[VK_PS4_MAX_POOLED_SETS];
     uint32_t free_count;
+    /* Every set currently allocated from this pool, so Reset/Destroy can
+     * reclaim sets the app never frees individually (bgfx resets per frame). */
+    VkPs4DescriptorSet *live_head;
 };
 
 struct VkPs4DescriptorSet {
@@ -584,6 +612,7 @@ struct VkPs4DescriptorSet {
     VkPs4Device *device;
     VkPs4DescriptorPool *pool;
     VkPs4DescriptorSetLayout *layout;
+    VkPs4DescriptorSet *pool_prev, *pool_next;   /* pool->live_head list */
     VkPs4DescriptorBinding bindings[VK_PS4_MAX_DESCRIPTOR_BINDINGS];
     uint32_t binding_count;
     /* VK_EXT_descriptor_indexing: variable descriptor count for the
@@ -680,6 +709,7 @@ struct VkPs4Swapchain {
 void *vk_ps4_alloc(const VkAllocationCallbacks *alloc, size_t size, size_t alignment);
 void *vk_ps4_alloc_zero(const VkAllocationCallbacks *alloc, size_t size, size_t alignment);
 void vk_ps4_free(const VkAllocationCallbacks *alloc, void *ptr);
+void vk_ps4_place_shader_code(GnmShaderMetadata *md, const void *binary, size_t size);
 
 /* === Format mapping === */
 GnmDataFormat vk_ps4_vk_format_to_gnm(VkFormat format);
@@ -930,5 +960,45 @@ VKAPI_ATTR void VKAPI_CALL vk_ps4_CmdDispatchBase(VkCommandBuffer, uint32_t, uin
 #ifdef __cplusplus
 }
 #endif
+
+/* CP DMA (copies, fills, clears) writes through L2, but shaders and vertex
+ * fetch read through TC L1 / K$, and CB/DB write memory directly. Mark the
+ * command buffer after any DMA; the next draw/dispatch writes L2 back and
+ * invalidates the shader caches first (vk_ps4_flush_dma_writes). */
+void vk_ps4_flush_dma_writes(VkPs4CommandBuffer *cmd);
+static inline VkPs4CommandBuffer *vk_ps4_cmd_from_gnm(GnmCommandBuffer *g) {
+    return (VkPs4CommandBuffer *)((char *)g - offsetof(VkPs4CommandBuffer, gnm_cmd));
+}
+#define sceGnmDrawCmdCopyMemory(g, d, s, n) \
+    (vk_ps4_cmd_from_gnm(g)->dma_dirty = true, sceGnmDrawCmdCopyMemory((g), (d), (s), (n)))
+#define sceGnmDrawCmdFillMemory(g, a, n, v) \
+    (vk_ps4_cmd_from_gnm(g)->dma_dirty = true, sceGnmDrawCmdFillMemory((g), (a), (n), (v)))
+
+
+/* ---- lightweight per-frame profiler (report via klog once per second) ---- */
+enum {
+    VK_PS4_PROF_WAITFENCE, VK_PS4_PROF_ACQUIRE, VK_PS4_PROF_SUBMIT, VK_PS4_PROF_PRESENT,
+    VK_PS4_PROF_CMDBUF, VK_PS4_PROF_MAP, VK_PS4_PROF_DESC, VK_PS4_PROF_BINDDESC,
+    VK_PS4_PROF_DRAW, VK_PS4_PROF_COPY, VK_PS4_PROF_BIND, VK_PS4_PROF_RP,
+    VK_PS4_PROF_CREATE, VK_PS4_PROF_N
+};
+extern uint64_t vk_ps4_prof_us[VK_PS4_PROF_N];
+extern uint32_t vk_ps4_prof_calls[VK_PS4_PROF_N];
+extern int vk_ps4_log_quiet;
+extern int vk_ps4_debug_enabled;   /* /data/vkps4_debug exists */
+#ifdef __ORBIS__
+#define VK_PS4_DEBUG_FLAG_FILE "/data/vkps4_debug"
+#else
+#define VK_PS4_DEBUG_FLAG_FILE "/tmp/vkps4_debug"
+#endif
+uint64_t vk_ps4_now_us(void);
+void vk_ps4_prof_frame(void);
+typedef struct { uint64_t t0; int b; } VkPs4ProfScope;
+static inline void vk_ps4_prof_end(VkPs4ProfScope *s) {
+    vk_ps4_prof_us[s->b] += vk_ps4_now_us() - s->t0;
+    vk_ps4_prof_calls[s->b]++;
+}
+#define VK_PS4_PROF(bucket) \
+    VkPs4ProfScope _vkps4_prof __attribute__((cleanup(vk_ps4_prof_end))) = { vk_ps4_now_us(), VK_PS4_PROF_##bucket }
 
 #endif /* VK_PS4_INTERNAL_H */

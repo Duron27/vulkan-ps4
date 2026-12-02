@@ -18,8 +18,11 @@
  * (stencil ref/mask/ops don't have GNM API wrappers). */
 #include <pm4/sid.h>
 #include <pm4/amdgfxregs.h>
+#include <gpuaddr.h>
 
-#define VK_PS4_CMD_BUFFER_SIZE (256 * 1024)  /* 256KB default PM4 buffer */
+/* A full dashboard frame overflowed 256 KB: every draw also carries its
+ * descriptor tables inside the buffer, and anything past the end was dropped. */
+#define VK_PS4_CMD_BUFFER_SIZE (4 * 1024 * 1024)
 
 /* Forward declaration from vk_ps4_pipeline.c */
 extern GnmPrimitiveType vk_topology_to_gnm(VkPrimitiveTopology topology);
@@ -58,6 +61,8 @@ static bool vk_format_has_stencil(VkFormat fmt) {
 /* Emit a single PM4 SET_CONTEXT_REG packet.
  * Used for registers that don't have GNM API wrappers
  * (stencil ref/mask, stencil ops, stencil clear, depth bounds). */
+static void vk_ps4_emit_raster_state(VkPs4CommandBuffer *cmd, const VkPs4Pipeline *pipe);
+static uint32_t vk_ps4_line_width_reg(float w);
 static void vk_ps4_emit_context_reg(GnmCommandBuffer *cmd, uint32_t reg_addr, uint32_t value) {
     /* Validate register address is in context register space */
     if (reg_addr < SI_CONTEXT_REG_OFFSET || reg_addr >= SI_CONTEXT_REG_END) {
@@ -319,13 +324,23 @@ static bool vk_ps4_rt_is_tiled(const GnmRenderTarget *rt) {
 /* FillMemory-based color clear for a render target.
  * Works correctly for linear RTs. For tiled RTs, the data written
  * will not match the tiled layout (known limitation). */
+/* GPU address of an image's first byte.  Swapchain images wrap VideoOut
+ * buffers and have no VkDeviceMemory; their address is only in the RT. */
+static uint64_t vk_ps4_image_base(const VkPs4Image *img) {
+    if (img->memory && img->memory->gnm_mem.mapped)
+        return (uint64_t)img->memory->gnm_mem.mapped + img->memory_offset;
+    if (img->is_render_target)
+        return (uint64_t)sceGnmRtGetBaseAddr(&img->gnm_rt);
+    return 0;
+}
+
 static void vk_ps4_clear_color_fillmem(GnmCommandBuffer *cmd,
                                         VkPs4Image *img,
                                         const VkClearColorValue *cc) {
-    if (!img->memory || !img->memory->gnm_mem.mapped) return;
-
-    uint64_t rt_addr = (uint64_t)img->memory->gnm_mem.mapped +
-                       img->memory_offset;
+    /* Swapchain images wrap VideoOut buffers and have no VkDeviceMemory:
+     * their address lives only in the render target descriptor. */
+    uint64_t rt_addr = vk_ps4_image_base(img);
+    if (!rt_addr) return;
     uint32_t bpp = vk_format_to_bpp(img->create_info.format);
     uint32_t surface_w = img->create_info.extent.width;
     uint32_t surface_h = img->create_info.extent.height;
@@ -543,9 +558,22 @@ static uint32_t vk_ps4_subpass_depth_attachment(VkPs4CommandBuffer *cmd) {
  * by a draw-based clear. This restores VS/PS shaders, blend state, RT mask,
  * depth/stencil control, and primitive type so the app can continue drawing
  * without re-binding its pipeline (per Vulkan spec for CmdClearAttachments). */
+VKAPI_ATTR void VKAPI_CALL vk_ps4_CmdSetViewport(VkCommandBuffer, uint32_t, uint32_t, const VkViewport *);
+VKAPI_ATTR void VKAPI_CALL vk_ps4_CmdSetScissor(VkCommandBuffer, uint32_t, uint32_t, const VkRect2D *);
+
+/* Apply a pipeline's static viewport/scissor (those not declared dynamic). */
+static void vk_ps4_emit_static_viewport(VkPs4CommandBuffer *cmd, const VkPs4Pipeline *pipe) {
+    if (pipe->has_static_viewport)
+        vk_ps4_CmdSetViewport((VkCommandBuffer)cmd, 0, 1, &pipe->static_viewport);
+    if (pipe->has_static_scissor)
+        vk_ps4_CmdSetScissor((VkCommandBuffer)cmd, 0, 1, &pipe->static_scissor);
+}
+
 static void vk_ps4_rebind_pipeline_state(VkPs4CommandBuffer *cmd) {
     VkPs4Pipeline *pipe = cmd->current_pipeline;
     if (!pipe || pipe->bind_point != VK_PIPELINE_BIND_POINT_GRAPHICS) return;
+
+    vk_ps4_emit_static_viewport(cmd, pipe);
 
     /* Re-emit primitive type */
     sceGnmDrawCmdSetPrimitiveType(&cmd->gnm_cmd,
@@ -586,6 +614,13 @@ static void vk_ps4_rebind_pipeline_state(VkPs4CommandBuffer *cmd) {
     /* Re-emit PS if present */
     if (pipe->has_ps) {
         sceGnmDrawCmdSetPsShader(&cmd->gnm_cmd, &pipe->ps_regs);
+        if (pipe->ps_input_semantic_count > 0) {
+            sceGnmDrawCmdSetPsInputUsage(
+                &cmd->gnm_cmd,
+                pipe->vs_export_semantics, pipe->vs_export_semantic_count,
+                pipe->ps_input_semantics, pipe->ps_input_semantic_count
+            );
+        }
     }
 
     /* Re-emit fetch shader */
@@ -615,6 +650,8 @@ static void vk_ps4_rebind_pipeline_state(VkPs4CommandBuffer *cmd) {
         }
         sceGnmDrawCmdSetRenderTargetMask(&cmd->gnm_cmd, 0xFFFFFFFF);
     }
+
+    vk_ps4_emit_raster_state(cmd, pipe);
 
     /* Re-emit depth/stencil control */
     if (pipe->has_depth_stencil_state) {
@@ -917,6 +954,7 @@ vk_ps4_FreeCommandBuffers(VkDevice device, VkCommandPool commandPool,
 
 VKAPI_ATTR VkResult VKAPI_CALL
 vk_ps4_BeginCommandBuffer(VkCommandBuffer commandBuffer, const VkCommandBufferBeginInfo *pBeginInfo) {
+    VK_PS4_PROF(CMDBUF);
     (void)pBeginInfo;
     if (!commandBuffer) return VK_ERROR_INITIALIZATION_FAILED;
     VkPs4CommandBuffer *cmd = (VkPs4CommandBuffer *)commandBuffer;
@@ -955,6 +993,7 @@ vk_ps4_BeginCommandBuffer(VkCommandBuffer commandBuffer, const VkCommandBufferBe
 
 VKAPI_ATTR VkResult VKAPI_CALL
 vk_ps4_EndCommandBuffer(VkCommandBuffer commandBuffer) {
+    VK_PS4_PROF(CMDBUF);
     if (!commandBuffer) return VK_ERROR_INITIALIZATION_FAILED;
     VkPs4CommandBuffer *cmd = (VkPs4CommandBuffer *)commandBuffer;
     cmd->is_recording = false;
@@ -989,6 +1028,7 @@ vk_ps4_ResetCommandBuffer(VkCommandBuffer commandBuffer, VkCommandBufferResetFla
 
 VKAPI_ATTR VkResult VKAPI_CALL
 vk_ps4_ResetCommandPool(VkDevice device, VkCommandPool commandPool, VkCommandPoolResetFlags flags) {
+    VK_PS4_PROF(CMDBUF);
     (void)flags;
     if (!device || !commandPool) return VK_ERROR_INITIALIZATION_FAILED;
     VkPs4Device *dev = (VkPs4Device *)device;
@@ -1032,6 +1072,7 @@ vk_ps4_TrimCommandPool(VkDevice device, VkCommandPool commandPool, VkCommandPool
 
 VKAPI_ATTR void VKAPI_CALL
 vk_ps4_CmdBindPipeline(VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint, VkPipeline pipeline) {
+    VK_PS4_PROF(BIND);
     if (!commandBuffer || !pipeline) return;
     VkPs4CommandBuffer *cmd = (VkPs4CommandBuffer *)commandBuffer;
     VkPs4Pipeline *pipe = (VkPs4Pipeline *)pipeline;
@@ -1040,11 +1081,18 @@ vk_ps4_CmdBindPipeline(VkCommandBuffer commandBuffer, VkPipelineBindPoint pipeli
     if (pipe->bind_point != pipelineBindPoint) return;
 
     cmd->current_pipeline = pipe;
+    VK_PS4_TRACE_N(30, "BindPipeline: %p fetch=%d vbslot=%d(%u) vs_slots=%u ps_slots=%u vs_pc=%u ps_pc=%u",
+                   (void *)pipe, (int)pipe->has_fetch_shader, (int)pipe->has_vb_table_slot,
+                   pipe->vertex_buffer_table_slot, pipe->vs_input_usage_slot_count,
+                   pipe->ps_input_usage_slot_count, pipe->vs_push_const_slot_count,
+                   pipe->ps_push_const_slot_count);
 
     if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS) {
         /* Set primitive type */
         sceGnmDrawCmdSetPrimitiveType(&cmd->gnm_cmd,
             vk_topology_to_gnm(pipe->input_assembly_state.topology));
+
+        vk_ps4_emit_static_viewport(cmd, pipe);
 
         /* Set vertex shader (or LS/ES if tessellation/geometry is active).
          * On GCN, the post-tessellation vertex stage (domain shader / TES
@@ -1098,6 +1146,13 @@ vk_ps4_CmdBindPipeline(VkCommandBuffer commandBuffer, VkPipelineBindPoint pipeli
         /* Set pixel shader only if the pipeline has one */
         if (pipe->has_ps) {
             sceGnmDrawCmdSetPsShader(&cmd->gnm_cmd, &pipe->ps_regs);
+            if (pipe->ps_input_semantic_count > 0) {
+                sceGnmDrawCmdSetPsInputUsage(
+                    &cmd->gnm_cmd,
+                    pipe->vs_export_semantics, pipe->vs_export_semantic_count,
+                    pipe->ps_input_semantics, pipe->ps_input_semantic_count
+                );
+            }
         }
 
         /* Bind fetch shader if the pipeline has one */
@@ -1137,6 +1192,8 @@ vk_ps4_CmdBindPipeline(VkCommandBuffer commandBuffer, VkPipelineBindPoint pipeli
             }
             sceGnmDrawCmdSetRenderTargetMask(&cmd->gnm_cmd, 0xFFFFFFFF);
         }
+
+        vk_ps4_emit_raster_state(cmd, pipe);
 
         /* Emit depth/stencil state.
          * When pDepthStencilState is NULL, the Vulkan spec requires that
@@ -1195,6 +1252,7 @@ vk_ps4_CmdBindPipeline(VkCommandBuffer commandBuffer, VkPipelineBindPoint pipeli
 
 VKAPI_ATTR void VKAPI_CALL
 vk_ps4_CmdSetViewport(VkCommandBuffer commandBuffer, uint32_t firstViewport, uint32_t viewportCount, const VkViewport *pViewports) {
+    VK_PS4_PROF(BIND);
     if (!commandBuffer || !pViewports) return;
     VkPs4CommandBuffer *cmd = (VkPs4CommandBuffer *)commandBuffer;
 
@@ -1218,6 +1276,7 @@ vk_ps4_CmdSetViewport(VkCommandBuffer commandBuffer, uint32_t firstViewport, uin
 
 VKAPI_ATTR void VKAPI_CALL
 vk_ps4_CmdSetScissor(VkCommandBuffer commandBuffer, uint32_t firstScissor, uint32_t scissorCount, const VkRect2D *pScissors) {
+    VK_PS4_PROF(BIND);
     if (!commandBuffer || !pScissors) return;
     VkPs4CommandBuffer *cmd = (VkPs4CommandBuffer *)commandBuffer;
 
@@ -1349,19 +1408,10 @@ vk_ps4_CmdSetLineWidth(VkCommandBuffer commandBuffer, float lineWidth) {
     if (!commandBuffer) return;
     VkPs4CommandBuffer *cmd = (VkPs4CommandBuffer *)commandBuffer;
 
-    /* PA_SU_LINE_CNTL: [15:0]=WIDTH (in 4.12 fixed-point format).
-     * Convert float pixels to fixed-point: width * 4096.
-     * Clamp to valid range. 0xFFFF/4096 ≈ 15.9998 is the max representable
-     * value in 4.12 fixed point — 16.0 would be 0x10000 which wraps to 0. */
-    if (lineWidth < 0.0f) lineWidth = 0.0f;
-    uint32_t width_fixed;
-    if (lineWidth >= 16.0f) {
-        width_fixed = 0xFFFF;  /* saturate at max representable width */
-    } else {
-        width_fixed = (uint32_t)(lineWidth * 4096.0f) & 0xFFFF;
-    }
-    vk_ps4_emit_context_reg(&cmd->gnm_cmd,
-        R_028A08_PA_SU_LINE_CNTL, S_028A08_WIDTH(width_fixed));
+    /* PA_SU_LINE_CNTL.WIDTH = width * 8 (RADV); the old 4.12 encoding
+     * made 1.0 a 512px line. */
+    vk_ps4_emit_context_reg(&cmd->gnm_cmd, R_028A08_PA_SU_LINE_CNTL,
+        vk_ps4_line_width_reg(lineWidth));
 }
 
 /* CmdBindDescriptorSets moved to vk_ps4_descriptor.c */
@@ -1369,6 +1419,7 @@ vk_ps4_CmdSetLineWidth(VkCommandBuffer commandBuffer, float lineWidth) {
 VKAPI_ATTR void VKAPI_CALL
 vk_ps4_CmdBindVertexBuffers(VkCommandBuffer commandBuffer, uint32_t firstBinding,
                              uint32_t bindingCount, const VkBuffer *pBuffers, const VkDeviceSize *pOffsets) {
+    VK_PS4_PROF(BIND);
     if (!commandBuffer || !pBuffers) return;
     VkPs4CommandBuffer *cmd = (VkPs4CommandBuffer *)commandBuffer;
 
@@ -1426,6 +1477,7 @@ vk_ps4_CmdBindVertexBuffers(VkCommandBuffer commandBuffer, uint32_t firstBinding
 
 VKAPI_ATTR void VKAPI_CALL
 vk_ps4_CmdBindIndexBuffer(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset, VkIndexType indexType) {
+    VK_PS4_PROF(BIND);
     if (!commandBuffer) return;
     VkPs4CommandBuffer *cmd = (VkPs4CommandBuffer *)commandBuffer;
     cmd->index_buffer.buffer = buffer;
@@ -1448,22 +1500,146 @@ vk_ps4_CmdBindIndexBuffer(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDevi
     }
 }
 
+
+/* Copy the vertex buffer V#s into the command buffer for this draw, with
+ * each binding's stride from the bound pipeline.  cmd->gnm_vertex_buffers
+ * is rewritten by later binds before the GPU runs, so it can't be pointed
+ * at directly. */
+static void *vk_ps4_snapshot_vb_table(VkPs4CommandBuffer *cmd) {
+    uint32_t n = cmd->vertex_binding_count;
+    GnmBuffer *t = (GnmBuffer *)sceGnmCmdAllocInside(&cmd->gnm_cmd, n * sizeof(GnmBuffer), 16);
+    if (!t) return cmd->gnm_vertex_buffers;
+    const VkPipelineVertexInputStateCreateInfo *vi =
+        cmd->current_pipeline ? &cmd->current_pipeline->vertex_input_state : NULL;
+    for (uint32_t i = 0; i < n; i++) {
+        t[i] = cmd->gnm_vertex_buffers[i];
+        /* psbc fetches attributes with typed loads whose format is in the
+         * instruction; the descriptor must pass all four channels through
+         * (the R32_FLOAT default selects X,0,0,1 and zeroes y/z on GFX7). */
+        t[i].dstselx = GNM_CHAN_X;
+        t[i].dstsely = GNM_CHAN_Y;
+        t[i].dstselz = GNM_CHAN_Z;
+        t[i].dstselw = GNM_CHAN_W;
+        VkPs4Buffer *vb = (VkPs4Buffer *)cmd->vertex_buffers[i].buffer;
+        if (!vb || !vi || !vi->pVertexBindingDescriptions) continue;
+        for (uint32_t b = 0; b < vi->vertexBindingDescriptionCount; b++) {
+            if (vi->pVertexBindingDescriptions[b].binding != i) continue;
+            uint32_t stride = vi->pVertexBindingDescriptions[b].stride;
+            if (stride) {
+                uint64_t bytes = vb->create_info.size - cmd->vertex_buffers[i].offset;
+                t[i].stride = stride & 0x3fff;
+                t[i].numrecords = (uint32_t)(bytes / stride);
+            }
+            break;
+        }
+    }
+    {   /* DEBUG: per-draw vertex buffer for one frame */
+        extern unsigned vk_ps4_dbg_frame;
+        static unsigned dbg_v;
+        if (vk_ps4_dbg_frame == 199 && n && dbg_v < 40) {
+            dbg_v++;
+            uint64_t a = ((uint64_t)t[0].baseaddresshi << 32) | t[0].baseaddress;
+            const uint32_t *u = (const uint32_t *)(uintptr_t)a;
+            const float *f = (const float *)u;
+            vk_ps4_log("DBGV pipe=%p va=0x%llx stride=%u n=%u fmt=%u/%u | %g %g %g | %08x %08x %08x %08x %08x %08x %08x",
+                       (void *)cmd->current_pipeline, (unsigned long long)a, (unsigned)t[0].stride, t[0].numrecords,
+                       (unsigned)t[0].dataformat, (unsigned)t[0].numformat, f[0], f[1], f[2], u[3], u[4], u[5], u[6], u[7], u[8], u[9]);
+        }
+    }
+    VK_PS4_TRACE_N(10, "vb_table: %u bindings at %p stride0=%u n0=%u", n, (void *)t,
+                   n ? (unsigned)t[0].stride : 0u, n ? t[0].numrecords : 0u);
+    return t;
+}
+
+/* VB table pointer: 64-bit for a Sony fetch shader (it reads the table with
+ * SMRD through an SGPR pair), one SGPR for psbc vertex shaders. */
+/* PA_SU_SC_MODE_CNTL (0x28814) from the pipeline's rasterization state:
+ * cull front/back (bits 0/1), FACE = clockwise front (bit 2), polygon offset
+ * enables (bits 11/12) and the triangle poly types (5-7, 8-10). */
+/* PA_SU_LINE_CNTL.WIDTH, as RADV: line width * 8, clamped. */
+static uint32_t vk_ps4_line_width_reg(float w) {
+    if (!(w > 0.0f)) w = 1.0f;
+    float f = w * 8.0f;
+    if (f > 65535.0f) f = 65535.0f;
+    return S_028A08_WIDTH((uint32_t)f);
+}
+
+static void vk_ps4_emit_raster_state(VkPs4CommandBuffer *cmd, const VkPs4Pipeline *pipe) {
+    const VkPipelineRasterizationStateCreateInfo *rs = &pipe->rasterization_state;
+    /* PA_SU_SC_MODE_CNTL: CULL_FRONT[0] CULL_BACK[1] FACE[2] POLY_MODE[4:3]
+     * POLYMODE_FRONT_PTYPE[7:5] POLYMODE_BACK_PTYPE[10:8] (0=points 1=lines
+     * 2=triangles) POLY_OFFSET_FRONT/BACK_ENABLE[11]/[12]. */
+    uint32_t ptype = 2;
+    bool have_rs = rs->sType == VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    if (have_rs && rs->polygonMode == VK_POLYGON_MODE_LINE) ptype = 1;
+    if (have_rs && rs->polygonMode == VK_POLYGON_MODE_POINT) ptype = 0;
+    uint32_t v = (ptype << 5) | (ptype << 8);
+    if (ptype != 2) v |= 1u << 3;              /* POLY_MODE = dual (use PTYPEs) */
+    if (have_rs) {
+        if (rs->cullMode & VK_CULL_MODE_FRONT_BIT) v |= 1u << 0;
+        if (rs->cullMode & VK_CULL_MODE_BACK_BIT)  v |= 1u << 1;
+        if (rs->frontFace == VK_FRONT_FACE_CLOCKWISE) v |= 1u << 2;
+        if (rs->depthBiasEnable) v |= (1u << 11) | (1u << 12);
+    }
+    vk_ps4_emit_context_reg(&cmd->gnm_cmd, 0x28814, v);
+    /* Lines and points: CLEAR_STATE leaves these 0, which rasterizes
+     * nothing.  Point size 1px (12.4 half-size = 8) with gl_PointSize
+     * export allowed up to the max, same as RADV. */
+    if (!pipe->dyn_line_width)
+        vk_ps4_emit_context_reg(&cmd->gnm_cmd, R_028A08_PA_SU_LINE_CNTL,
+            vk_ps4_line_width_reg(have_rs ? rs->lineWidth : 1.0f));
+    vk_ps4_emit_context_reg(&cmd->gnm_cmd, R_028A00_PA_SU_POINT_SIZE,
+        S_028A00_HEIGHT(8) | S_028A00_WIDTH(8));
+    vk_ps4_emit_context_reg(&cmd->gnm_cmd, R_028A04_PA_SU_POINT_MINMAX,
+        S_028A04_MIN_SIZE(0) | S_028A04_MAX_SIZE(0xFFFF));
+}
+
+void vk_ps4_flush_dma_writes(VkPs4CommandBuffer *cmd) {
+    if (!cmd->dma_dirty) return;
+    GnmCommandBuffer *g = &cmd->gnm_cmd;
+    if ((uint32_t)(g->endptr - g->cmdptr) < 9 && g->callback.func)
+        g->callback.func(g, 9, g->callback.userdata);
+    if ((uint32_t)(g->endptr - g->cmdptr) < 9) return;   /* stays dirty */
+    cmd->dma_dirty = false;
+    /* ACQUIRE_MEM over the whole address range: TC_WB (bit 18) writes L2
+     * back to memory, then TCL1 (22), TC/L2 (23), CB/DB (25,26 + dest bases),
+     * K$ (27) and I$ (29) are invalidated. Follow with PFP_SYNC_ME so PFP
+     * index/indirect fetches wait for ME DMA + cache flush to finish. */
+    g->cmdptr[0] = PKT3(PKT3_ACQUIRE_MEM, 5, 0);
+    g->cmdptr[1] = 0x2EC47FC0u;
+    g->cmdptr[2] = 0xffffffffu;
+    g->cmdptr[3] = 0x000000ffu;
+    g->cmdptr[4] = 0;
+    g->cmdptr[5] = 0;
+    g->cmdptr[6] = 0xa;
+    g->cmdptr[7] = PKT3(PKT3_PFP_SYNC_ME, 0, 0);
+    g->cmdptr[8] = 0;
+    g->cmdptr += 9;
+}
+
+static void vk_ps4_set_vb_table_ptr(VkPs4CommandBuffer *cmd, void *table) {
+    VkPs4Pipeline *pipe = cmd->current_pipeline;
+    if (pipe->has_fetch_shader)
+        sceGnmDrawCmdSetPointerUserData(&cmd->gnm_cmd, GNM_STAGE_VS,
+                                        pipe->vertex_buffer_table_slot, table);
+    else
+        sceGnmDrawCmdSetUserData(&cmd->gnm_cmd, GNM_STAGE_VS,
+                                 pipe->vertex_buffer_table_slot, (uint32_t)(uintptr_t)table);
+}
+
 VKAPI_ATTR void VKAPI_CALL
 vk_ps4_CmdDraw(VkCommandBuffer commandBuffer, uint32_t vertexCount, uint32_t instanceCount,
                uint32_t firstVertex, uint32_t firstInstance) {
+    VK_PS4_PROF(DRAW);
     if (!commandBuffer) return;
     VkPs4CommandBuffer *cmd = (VkPs4CommandBuffer *)commandBuffer;
+    vk_ps4_flush_dma_writes(cmd);
 
     /* Emit vertex buffer table if dirty and pipeline has a VB table slot */
     if (cmd->vertex_buffers_dirty && cmd->current_pipeline &&
-        cmd->current_pipeline->has_fetch_shader &&
         cmd->current_pipeline->has_vb_table_slot &&
         cmd->vertex_binding_count > 0) {
-        sceGnmDrawCmdSetPointerUserData(
-            &cmd->gnm_cmd, GNM_STAGE_VS,
-            cmd->current_pipeline->vertex_buffer_table_slot,
-            cmd->gnm_vertex_buffers
-        );
+        vk_ps4_set_vb_table_ptr(cmd, vk_ps4_snapshot_vb_table(cmd));
         cmd->vertex_buffers_dirty = false;
     }
 
@@ -1525,19 +1701,19 @@ vk_ps4_CmdDraw(VkCommandBuffer commandBuffer, uint32_t vertexCount, uint32_t ins
 VKAPI_ATTR void VKAPI_CALL
 vk_ps4_CmdDrawIndexed(VkCommandBuffer commandBuffer, uint32_t indexCount, uint32_t instanceCount,
                       uint32_t firstIndex, int32_t vertexOffset, uint32_t firstInstance) {
+    VK_PS4_PROF(DRAW);
     if (!commandBuffer) return;
     VkPs4CommandBuffer *cmd = (VkPs4CommandBuffer *)commandBuffer;
+    vk_ps4_flush_dma_writes(cmd);
 
+    VK_PS4_TRACE_N(30, "DrawIndexed: n=%u vb_dirty=%d vb_count=%u pipe=%p",
+                   indexCount, (int)cmd->vertex_buffers_dirty, cmd->vertex_binding_count,
+                   (void *)cmd->current_pipeline);
     /* Emit vertex buffer table if dirty and pipeline has a VB table slot */
     if (cmd->vertex_buffers_dirty && cmd->current_pipeline &&
-        cmd->current_pipeline->has_fetch_shader &&
         cmd->current_pipeline->has_vb_table_slot &&
         cmd->vertex_binding_count > 0) {
-        sceGnmDrawCmdSetPointerUserData(
-            &cmd->gnm_cmd, GNM_STAGE_VS,
-            cmd->current_pipeline->vertex_buffer_table_slot,
-            cmd->gnm_vertex_buffers
-        );
+        vk_ps4_set_vb_table_ptr(cmd, vk_ps4_snapshot_vb_table(cmd));
         cmd->vertex_buffers_dirty = false;
     }
 
@@ -1598,12 +1774,13 @@ vk_ps4_CmdDrawIndexed(VkCommandBuffer commandBuffer, uint32_t indexCount, uint32
         void *gpu_addr = (char *)buf->memory->gnm_mem.mapped + buf->memory_offset +
                          cmd->index_buffer.offset;
         GnmDrawModifier mod = {0};
-        if (firstIndex > 0) {
-            /* DrawIndexOffset takes an index offset into the index buffer */
-            sceGnmDrawCmdDrawIndexOffset(&cmd->gnm_cmd, firstIndex, indexCount, mod);
-        } else {
-            sceGnmDrawCmdDrawIndex2(&cmd->gnm_cmd, indexCount, gpu_addr, mod);
-        }
+        /* Always DRAW_INDEX_2 at the first index's address. DRAW_INDEX_OFFSET_2
+         * (sceGnmDrawCmdDrawIndexOffset) needs the buffer's total index count
+         * set beforehand (INDEX_BUFFER_SIZE); without it indices past the
+         * limit fetch as 0 and triangles collapse onto vertex 0. */
+        const uint32_t isz = cmd->index_buffer.type == VK_INDEX_TYPE_UINT32 ? 4u : 2u;
+        sceGnmDrawCmdDrawIndex2(&cmd->gnm_cmd, indexCount,
+                                (char *)gpu_addr + (uint64_t)firstIndex * isz, mod);
     } else {
         /* Fallback: auto-draw */
         sceGnmDrawCmdDrawIndexAuto(&cmd->gnm_cmd, indexCount);
@@ -1615,18 +1792,14 @@ vk_ps4_CmdDrawIndirect(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceS
                        uint32_t drawCount, uint32_t stride) {
     if (!commandBuffer || !buffer) return;
     VkPs4CommandBuffer *cmd = (VkPs4CommandBuffer *)commandBuffer;
+    vk_ps4_flush_dma_writes(cmd);
     VkPs4Buffer *buf = (VkPs4Buffer *)buffer;
 
     /* Emit vertex buffer table if dirty */
     if (cmd->vertex_buffers_dirty && cmd->current_pipeline &&
-        cmd->current_pipeline->has_fetch_shader &&
         cmd->current_pipeline->has_vb_table_slot &&
         cmd->vertex_binding_count > 0) {
-        sceGnmDrawCmdSetPointerUserData(
-            &cmd->gnm_cmd, GNM_STAGE_VS,
-            cmd->current_pipeline->vertex_buffer_table_slot,
-            cmd->gnm_vertex_buffers
-        );
+        vk_ps4_set_vb_table_ptr(cmd, vk_ps4_snapshot_vb_table(cmd));
         cmd->vertex_buffers_dirty = false;
     }
 
@@ -1658,18 +1831,14 @@ vk_ps4_CmdDrawIndexedIndirect(VkCommandBuffer commandBuffer, VkBuffer buffer, Vk
                               uint32_t drawCount, uint32_t stride) {
     if (!commandBuffer || !buffer) return;
     VkPs4CommandBuffer *cmd = (VkPs4CommandBuffer *)commandBuffer;
+    vk_ps4_flush_dma_writes(cmd);
     VkPs4Buffer *buf = (VkPs4Buffer *)buffer;
 
     /* Emit vertex buffer table if dirty */
     if (cmd->vertex_buffers_dirty && cmd->current_pipeline &&
-        cmd->current_pipeline->has_fetch_shader &&
         cmd->current_pipeline->has_vb_table_slot &&
         cmd->vertex_binding_count > 0) {
-        sceGnmDrawCmdSetPointerUserData(
-            &cmd->gnm_cmd, GNM_STAGE_VS,
-            cmd->current_pipeline->vertex_buffer_table_slot,
-            cmd->gnm_vertex_buffers
-        );
+        vk_ps4_set_vb_table_ptr(cmd, vk_ps4_snapshot_vb_table(cmd));
         cmd->vertex_buffers_dirty = false;
     }
 
@@ -1696,6 +1865,7 @@ VKAPI_ATTR void VKAPI_CALL
 vk_ps4_CmdDispatch(VkCommandBuffer commandBuffer, uint32_t x, uint32_t y, uint32_t z) {
     if (!commandBuffer) return;
     VkPs4CommandBuffer *cmd = (VkPs4CommandBuffer *)commandBuffer;
+    vk_ps4_flush_dma_writes(cmd);
     sceGnmDrawCmdDispatchDirect(&cmd->gnm_cmd, x, y, z, 0);
 }
 
@@ -1718,7 +1888,8 @@ vk_ps4_CmdDispatchIndirect(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDev
     uint64_t gpu_addr = (uint64_t)((char *)buf->memory->gnm_mem.mapped +
                                     buf->memory_offset + offset);
     if (gpu_addr <= 0xFFFFFFFFULL) {
-        sceGnmDrawCmdDispatchIndirect(&cmd->gnm_cmd, (uint32_t)gpu_addr, 0);
+        vk_ps4_flush_dma_writes(cmd);
+    sceGnmDrawCmdDispatchIndirect(&cmd->gnm_cmd, (uint32_t)gpu_addr, 0);
         return;
     }
 
@@ -1736,6 +1907,7 @@ vk_ps4_CmdDispatchIndirect(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDev
     uint64_t staging_addr = (uint64_t)staging;
     /* staging_addr comes from AllocInside which is always in the 32-bit
      * command buffer address space, so the cast is safe. */
+    vk_ps4_flush_dma_writes(cmd);
     sceGnmDrawCmdDispatchIndirect(&cmd->gnm_cmd, (uint32_t)staging_addr, 0);
 }
 
@@ -1744,6 +1916,7 @@ vk_ps4_CmdDispatchIndirect(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDev
 VKAPI_ATTR void VKAPI_CALL
 vk_ps4_CmdCopyBuffer(VkCommandBuffer commandBuffer, VkBuffer srcBuffer, VkBuffer dstBuffer,
                      uint32_t regionCount, const VkBufferCopy *pRegions) {
+    VK_PS4_PROF(COPY);
     if (!commandBuffer || !pRegions) return;
     VkPs4CommandBuffer *cmd = (VkPs4CommandBuffer *)commandBuffer;
     VkPs4Buffer *src = (VkPs4Buffer *)srcBuffer;
@@ -2039,6 +2212,7 @@ VKAPI_ATTR void VKAPI_CALL
 vk_ps4_CmdCopyBufferToImage(VkCommandBuffer commandBuffer, VkBuffer srcBuffer, VkImage dstImage,
                             VkImageLayout dstImageLayout, uint32_t regionCount,
                             const VkBufferImageCopy *pRegions) {
+    VK_PS4_PROF(COPY);
     if (!commandBuffer || !pRegions) return;
     VkPs4CommandBuffer *cmd = (VkPs4CommandBuffer *)commandBuffer;
     VkPs4Buffer *src = (VkPs4Buffer *)srcBuffer;
@@ -2051,48 +2225,97 @@ vk_ps4_CmdCopyBufferToImage(VkCommandBuffer commandBuffer, VkBuffer srcBuffer, V
      * shader-based copy — deferred to Phase 3. */
     for (uint32_t i = 0; i < regionCount; i++) {
         const VkBufferImageCopy *r = &pRegions[i];
-        uint32_t bpp = vk_format_to_bpp(dst->create_info.format);
         bool compressed = vk_format_is_compressed(dst->create_info.format);
-        /* Buffer row length is in pixels; convert to bytes.
-         * For compressed, bufferRowLength is in blocks (per Vulkan spec). */
-        uint32_t src_pitch = r->bufferRowLength * bpp;
-        if (src_pitch == 0)
-            src_pitch = vk_format_row_size(dst->create_info.format,
-                                           dst->create_info.extent.width);
-        /* Use mip-level-specific dimensions for dst pitch */
-        uint32_t dst_mip_w = dst->create_info.extent.width >> r->imageSubresource.mipLevel;
-        if (dst_mip_w == 0) dst_mip_w = 1;
-        uint32_t dst_pitch = vk_format_row_size(dst->create_info.format, dst_mip_w);
         uint32_t copy_width = vk_format_row_size(dst->create_info.format, r->imageExtent.width);
+        uint32_t src_pitch = (r->bufferRowLength != 0)
+            ? vk_format_row_size(dst->create_info.format, r->bufferRowLength)
+            : copy_width;
         uint32_t copy_height = compressed ? (r->imageExtent.height + 3) / 4 : r->imageExtent.height;
+        uint32_t src_slice_rows = (r->bufferImageHeight != 0)
+            ? (compressed ? (r->bufferImageHeight + 3) / 4 : r->bufferImageHeight)
+            : copy_height;
+
+        /* Compute exact hardware pitch and mip/slice layout from the GNM texture descriptor */
+        uint32_t mip = r->imageSubresource.mipLevel;
+        uint32_t dst_mip_w = dst->create_info.extent.width >> mip;
+        if (dst_mip_w == 0) dst_mip_w = 1;
+        uint32_t dst_mip_h = dst->create_info.extent.height >> mip;
+        if (dst_mip_h == 0) dst_mip_h = 1;
+        uint32_t dst_mip_h_rows = compressed ? (dst_mip_h + 3) / 4 : dst_mip_h;
+        uint32_t dst_pitch = vk_format_row_size(dst->create_info.format, dst_mip_w);
+        bool use_gpa = !dst->is_render_target && !dst->is_depth_target;
+        GpaTextureInfo dst_tinfo;
+        if (use_gpa) {
+            dst_tinfo = sceGnmTexBuildInfo(&dst->gnm_texture);
+            GpaTilingParams tp = {0};
+            GpaSurfaceInfo si = {0};
+            if (sceGpaTpInit(&tp, &dst_tinfo, mip, 0) == GPA_ERR_OK &&
+                sceGpaComputeSurfaceInfo(&si, &tp) == GPA_ERR_OK && si.pitch > 0) {
+                dst_pitch = vk_format_row_size(dst->create_info.format, si.pitch);
+            }
+        }
 
         uint64_t src_base = (uint64_t)src->memory->gnm_mem.mapped +
                             src->memory_offset + r->bufferOffset;
         uint64_t dst_base = (uint64_t)dst->memory->gnm_mem.mapped +
                             dst->memory_offset;
+        uint32_t dst_y0 = compressed ? (uint32_t)r->imageOffset.y / 4u : (uint32_t)r->imageOffset.y;
+        uint32_t dst_x_bytes = vk_format_row_size(dst->create_info.format, (uint32_t)r->imageOffset.x);
+        {
+            uint64_t s_end = (uint64_t)src->memory->gnm_mem.mapped + src->memory->gnm_mem.size;
+            uint64_t d_end = (uint64_t)dst->memory->gnm_mem.mapped + dst->memory->gnm_mem.size;
+            uint64_t s_last = src_base + (uint64_t)src_pitch * src_slice_rows * r->imageExtent.depth;
+            uint64_t d_last = dst_base + (uint64_t)dst_pitch * (dst_y0 + copy_height) * r->imageExtent.depth;
+            VK_PS4_TRACE_N(40, "CopyBufferToImage: fmt=%u %ux%u tiling=%u rowlen=%u src=%llx..%llx (mem end %llx) dst=%llx..%llx (mem end %llx) pitch s=%u d=%u w=%u h=%u",
+                (unsigned)dst->create_info.format, dst->create_info.extent.width, dst->create_info.extent.height,
+                (unsigned)dst->create_info.tiling, r->bufferRowLength,
+                (unsigned long long)src_base, (unsigned long long)s_last, (unsigned long long)s_end,
+                (unsigned long long)dst_base, (unsigned long long)d_last, (unsigned long long)d_end,
+                src_pitch, dst_pitch, copy_width, copy_height);
+        }
 
-        /* Iterate over depth slices and array layers.
-         * Buffer layout: layers are stacked, each containing all depth slices.
-         * Image layout: same — (layer * depth + z) * slice_size. */
         uint32_t num_layers = r->imageSubresource.layerCount;
         if (num_layers == VK_REMAINING_ARRAY_LAYERS) {
             num_layers = dst->create_info.arrayLayers - r->imageSubresource.baseArrayLayer;
         }
         if (num_layers == 0) num_layers = 1;
-        uint64_t dst_slice_size = (uint64_t)dst_pitch * copy_height;
-        uint64_t src_slice_size = (uint64_t)src_pitch * copy_height;
+        uint64_t dst_slice_size = (uint64_t)dst_pitch * dst_mip_h_rows;
+        uint64_t src_slice_size = (uint64_t)src_pitch * src_slice_rows;
 
-        for (uint32_t z = 0; z < r->imageExtent.depth; z++) {
-            for (uint32_t layer = 0; layer < num_layers; layer++) {
+        for (uint32_t layer = 0; layer < num_layers; layer++) {
+            uint64_t dst_layer_off = 0;
+            if (use_gpa) {
+                uint64_t surf_size = 0, surf_off = 0;
+                if (sceGpaComputeSurfaceSizeOffset(&surf_size, &surf_off, &dst_tinfo, mip,
+                                                   r->imageSubresource.baseArrayLayer + layer) == GPA_ERR_OK) {
+                    dst_layer_off = surf_off;
+                }
+            } else {
+                dst_layer_off = (uint64_t)(r->imageSubresource.baseArrayLayer + layer) *
+                                (uint64_t)r->imageExtent.depth * dst_slice_size;
+            }
+            for (uint32_t z = 0; z < r->imageExtent.depth; z++) {
                 uint64_t src_slice_off = (uint64_t)(layer * r->imageExtent.depth + z) * src_slice_size;
-                uint64_t dst_slice_off =
-                    (uint64_t)((r->imageSubresource.baseArrayLayer + layer) * r->imageExtent.depth + z) * dst_slice_size;
-                for (uint32_t y = 0; y < copy_height; y++) {
-                    uint64_t src_addr = src_base + src_slice_off + (uint64_t)y * src_pitch;
-                    uint64_t dst_addr = dst_base + dst_slice_off +
-                                        (uint64_t)(r->imageOffset.y + y) * dst_pitch +
-                                        (uint64_t)r->imageOffset.x * bpp;
-                    sceGnmDrawCmdCopyMemory(&cmd->gnm_cmd, dst_addr, src_addr, copy_width);
+                uint64_t dst_z_off = dst_layer_off + (uint64_t)((uint32_t)r->imageOffset.z + z) * dst_slice_size;
+                if (src_pitch == dst_pitch && copy_width == dst_pitch && dst_x_bytes == 0) {
+                    uint64_t src_addr = src_base + src_slice_off;
+                    uint64_t dst_addr = dst_base + dst_z_off + (uint64_t)dst_y0 * dst_pitch;
+                    uint64_t total = (uint64_t)copy_width * copy_height;
+                    while (total > 0) {
+                        uint32_t chunk = (total > 0xFFFFFFFFu) ? 0xFFFFFFFFu : (uint32_t)total;
+                        sceGnmDrawCmdCopyMemory(&cmd->gnm_cmd, dst_addr, src_addr, chunk);
+                        src_addr += chunk;
+                        dst_addr += chunk;
+                        total -= chunk;
+                    }
+                } else {
+                    for (uint32_t y = 0; y < copy_height; y++) {
+                        uint64_t src_addr = src_base + src_slice_off + (uint64_t)y * src_pitch;
+                        uint64_t dst_addr = dst_base + dst_z_off +
+                                            (uint64_t)(dst_y0 + y) * dst_pitch +
+                                            dst_x_bytes;
+                        sceGnmDrawCmdCopyMemory(&cmd->gnm_cmd, dst_addr, src_addr, copy_width);
+                    }
                 }
             }
         }
@@ -2200,6 +2423,7 @@ static bool vk_ps4_attachment_used_before_subpass(VkPs4RenderPass *rp,
 VKAPI_ATTR void VKAPI_CALL
 vk_ps4_CmdBeginRenderPass(VkCommandBuffer commandBuffer, const VkRenderPassBeginInfo *pBeginInfo,
                           VkSubpassContents contents) {
+    VK_PS4_PROF(RP);
     (void)contents;
     if (!commandBuffer || !pBeginInfo) return;
     VkPs4CommandBuffer *cmd = (VkPs4CommandBuffer *)commandBuffer;
@@ -2513,6 +2737,7 @@ vk_ps4_CmdPipelineBarrier(VkCommandBuffer commandBuffer, VkPipelineStageFlags sr
                           uint32_t memoryBarrierCount, const VkMemoryBarrier *pMemoryBarriers,
                           uint32_t bufferMemoryBarrierCount, const VkBufferMemoryBarrier *pBufferMemoryBarriers,
                           uint32_t imageMemoryBarrierCount, const VkImageMemoryBarrier *pImageMemoryBarriers) {
+    VK_PS4_PROF(RP);
     if (!commandBuffer) return;
     VkPs4CommandBuffer *cmd = (VkPs4CommandBuffer *)commandBuffer;
 
@@ -2613,7 +2838,7 @@ vk_ps4_CmdClearColorImage(VkCommandBuffer commandBuffer, VkImage image, VkImageL
     VkPs4CommandBuffer *cmd = (VkPs4CommandBuffer *)commandBuffer;
     VkPs4Image *img = (VkPs4Image *)image;
 
-    if (!img->memory || !img->memory->gnm_mem.mapped) return;
+    if (!vk_ps4_image_base(img)) return;
 
     /* Tiled render targets require a draw-based clear because FillMemory
      * writes linearly and doesn't respect the tiled memory layout.
@@ -2701,8 +2926,7 @@ vk_ps4_CmdClearColorImage(VkCommandBuffer commandBuffer, VkImage image, VkImageL
             }
 
             for (uint32_t l = 0; l < layer_count; l++) {
-                uint64_t addr = (uint64_t)img->memory->gnm_mem.mapped +
-                                img->memory_offset +
+                uint64_t addr = vk_ps4_image_base(img) +
                                 (uint64_t)(range->baseArrayLayer + l) * layer_stride +
                                 mip_offset;
                 /* FillMemory takes uint32_t size — split large fills */
@@ -2848,12 +3072,11 @@ vk_ps4_CmdClearAttachments(VkCommandBuffer commandBuffer, uint32_t attachmentCou
             VkPs4ImageView *view = cmd->current_render_pass.framebuffer->attachments[att_idx];
             if (!view || !view->image || !view->image->is_render_target)
                 continue;
-            if (!view->image->memory || !view->image->memory->gnm_mem.mapped)
+            uint64_t rt_addr = vk_ps4_image_base(view->image);
+            if (!rt_addr)
                 continue;
 
             const VkClearColorValue *cc = &att->clearValue.color;
-            uint64_t rt_addr = (uint64_t)view->image->memory->gnm_mem.mapped +
-                               view->image->memory_offset;
             uint32_t bpp = vk_format_to_bpp(view->image->create_info.format);
             uint32_t surface_w = view->image->create_info.extent.width;
             uint32_t surface_h = view->image->create_info.extent.height;

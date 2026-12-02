@@ -212,6 +212,7 @@ vk_ps4_DestroyRenderPass(VkDevice device, VkRenderPass renderPass, const VkAlloc
 VKAPI_ATTR VkResult VKAPI_CALL
 vk_ps4_CreateFramebuffer(VkDevice device, const VkFramebufferCreateInfo *pCreateInfo,
                          const VkAllocationCallbacks *pAllocator, VkFramebuffer *pFramebuffer) {
+    VK_PS4_PROF(CREATE);
     if (!device || !pCreateInfo || !pFramebuffer) {
         return VK_ERROR_INITIALIZATION_FAILED;
     }

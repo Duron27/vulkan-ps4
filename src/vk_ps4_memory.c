@@ -17,6 +17,7 @@ vk_ps4_AllocateMemory(
     const VkAllocationCallbacks *pAllocator,
     VkDeviceMemory *pMemory
 ) {
+    VK_PS4_PROF(CREATE);
     if (!device || !pAllocateInfo || !pMemory) {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -26,6 +27,9 @@ vk_ps4_AllocateMemory(
 
     VkPs4Device *dev = (VkPs4Device *)device;
     const VkAllocationCallbacks *alloc = pAllocator ? pAllocator : &dev->allocator;
+    VK_PS4_TRACE_N(40, "AllocateMemory: size=%llu type=%u",
+                   (unsigned long long)pAllocateInfo->allocationSize,
+                   pAllocateInfo->memoryTypeIndex);
 
     VkPs4DeviceMemory *mem = vk_ps4_alloc_zero(alloc, sizeof(*mem), 16);
     if (!mem) {
@@ -68,6 +72,8 @@ vk_ps4_AllocateMemory(
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
 
+    VK_PS4_TRACE_N(60, "AllocateMemory: -> %p..%p", mem->gnm_mem.mapped,
+                   (void *)((char *)mem->gnm_mem.mapped + mem->gnm_mem.size));
     *pMemory = (VkDeviceMemory)mem;
     return VK_SUCCESS;
 }
@@ -96,6 +102,7 @@ vk_ps4_MapMemory(
     VkMemoryMapFlags flags,
     void **ppData
 ) {
+    VK_PS4_PROF(MAP);
     (void)device;
     (void)flags;
 
@@ -140,6 +147,7 @@ vk_ps4_UnmapMemory(VkDevice device, VkDeviceMemory memory) {
 
 VKAPI_ATTR VkResult VKAPI_CALL
 vk_ps4_FlushMappedMemoryRanges(VkDevice device, uint32_t rangeCount, const VkMappedMemoryRange *pRanges) {
+    VK_PS4_PROF(MAP);
     /* Garlic memory is write-combined; flush is a no-op.
      * Onion memory is CPU-coherent; flush is a no-op. */
     (void)device;

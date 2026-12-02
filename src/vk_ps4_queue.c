@@ -14,20 +14,31 @@
  * fallback (safe because QueueSubmit is serialized).
  */
 
+#include <stdio.h>
 #include "vk_ps4_internal.h"
+#include <stdbool.h>
+static unsigned dump_n_shared;   /* DEBUG cb dump counter */
 
 #include <string.h>
 
 /* Emit an EOP event write into the epilogue command buffer that writes
  * signal_value to the GPU label at gpuaddr.  Returns the number of bytes
  * written to the epilogue buffer. */
+/* Next free epilogue slot; the emit helpers write into it and leave it in
+ * dev->gnm_epilogue_cur for the caller to submit. */
+static uint32_t *vk_ps4_queue_next_epilogue(VkPs4Device *dev) {
+    uint32_t idx = dev->gnm_epilogue_next++ % dev->gnm_epilogue_slots;
+    dev->gnm_epilogue_cur = dev->gnm_epilogue_cmd +
+        (size_t)idx * dev->gnm_epilogue_cmd_dwords;
+    return dev->gnm_epilogue_cur;
+}
+
 static uint32_t vk_ps4_queue_emit_eop(
     VkPs4Device *dev, uint64_t gpuaddr, uint32_t signal_value
 ) {
+    uint32_t *slot = vk_ps4_queue_next_epilogue(dev);
     GnmCommandBuffer cmd = sceGnmCmdInit(
-        dev->gnm_epilogue_cmd,
-        dev->gnm_epilogue_cmd_dwords * sizeof(uint32_t),
-        NULL, NULL
+        slot, dev->gnm_epilogue_cmd_dwords * sizeof(uint32_t), NULL, NULL
     );
     /* CACHE_FLUSH_AND_INV_TS_EVENT flushes all caches and writes the
      * immediate value to gpuaddr when the GPU reaches this point. */
@@ -44,10 +55,9 @@ static uint32_t vk_ps4_queue_emit_eop(
 static uint32_t vk_ps4_queue_emit_waitmem(
     VkPs4Device *dev, uint64_t gpuaddr, uint32_t refval
 ) {
+    uint32_t *slot = vk_ps4_queue_next_epilogue(dev);
     GnmCommandBuffer cmd = sceGnmCmdInit(
-        dev->gnm_epilogue_cmd,
-        dev->gnm_epilogue_cmd_dwords * sizeof(uint32_t),
-        NULL, NULL
+        slot, dev->gnm_epilogue_cmd_dwords * sizeof(uint32_t), NULL, NULL
     );
     /* Wait until the GPU label equals refval.  Mask 0xffffffff compares
      * all 32 bits. */
@@ -59,6 +69,7 @@ static uint32_t vk_ps4_queue_emit_waitmem(
 
 VKAPI_ATTR VkResult VKAPI_CALL
 vk_ps4_QueueSubmit(VkQueue queue, uint32_t submitCount, const VkSubmitInfo *pSubmits, VkFence fence) {
+    VK_PS4_PROF(SUBMIT);
     if (!queue) {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -68,6 +79,14 @@ vk_ps4_QueueSubmit(VkQueue queue, uint32_t submitCount, const VkSubmitInfo *pSub
 
     for (uint32_t i = 0; i < submitCount; i++) {
         const VkSubmitInfo *submit = &pSubmits[i];
+        vk_ps4_log("QueueSubmit[%u]: waits=%u cbs=%u signals=%u fence=%p", i,
+                   submit->waitSemaphoreCount, submit->commandBufferCount,
+                   submit->signalSemaphoreCount, (void *)fence);
+        for (uint32_t w = 0; w < submit->waitSemaphoreCount; w++) {
+            VkPs4Semaphore *ws = (VkPs4Semaphore *)submit->pWaitSemaphores[w];
+            if (ws) vk_ps4_log("  wait sem %p: signaled=%d label=%u want=%u", (void *)ws,
+                               (int)ws->signaled, ws->label ? *ws->label : 0u, ws->signal_value);
+        }
 
         /* Wait semaphores — emit GPU WaitMem packets into the epilogue
          * command buffer and submit them before the user's command buffers.
@@ -82,13 +101,13 @@ vk_ps4_QueueSubmit(VkQueue queue, uint32_t submitCount, const VkSubmitInfo *pSub
             VkPs4Semaphore *sem = (VkPs4Semaphore *)submit->pWaitSemaphores[w];
             if (!sem) continue;
 
-            if (dev && dev->gnm_epilogue_cmd && sem->label) {
+            if (dev && dev->gnm_epilogue_cmd && sem->label && !sem->signaled) {
                 /* GPU wait: emit WaitMem into epilogue and submit it. */
                 uint64_t label_addr = (uint64_t)(uintptr_t)sem->label;
                 uint32_t wait_bytes = vk_ps4_queue_emit_waitmem(
                     dev, label_addr, sem->signal_value
                 );
-                void *wait_addr = dev->gnm_epilogue_cmd;
+                void *wait_addr = dev->gnm_epilogue_cur;
                 int32_t wait_result = sceGnmSubmitCommandBuffers(
                     1, &wait_addr, &wait_bytes, NULL, NULL
                 );
@@ -122,8 +141,37 @@ vk_ps4_QueueSubmit(VkQueue queue, uint32_t submitCount, const VkSubmitInfo *pSub
 
             /* Submit to GNM — pass NULL for ccb_addrs and ccb_sizes
              * since we don't use a separate constant command buffer. */
-            vk_ps4_log("QueueSubmit: sceGnmSubmitCommandBuffers dwords=%u",
-                       cmd->pm4_used);
+            vk_ps4_log("QueueSubmit: sceGnmSubmitCommandBuffers dwords=%u at %p",
+                       cmd->pm4_used, dcb_addr);
+#ifdef __ORBIS__
+            {   /* Dump the first few command buffers for offline decoding. */
+                if (!vk_ps4_log_quiet) {   /* keep the latest 8: the hung one is always among them */
+                    char path[64];
+                    snprintf(path, sizeof(path), "/data/vkps4_cb_%u.bin", dump_n_shared++ % 8);
+                    FILE *df = fopen(path, "wb");
+                    if (df) { fwrite(dcb_addr, 1, cmd_size_bytes, df); fclose(df); }
+                }
+            }
+            {   /* DEBUG dry run: /data/vkps4_dryrun present -> never send draws to the GPU */
+                static int dry = -1;
+                if (dry < 0) { FILE *t = fopen("/data/vkps4_dryrun", "rb"); dry = t != NULL; if (t) fclose(t); }
+                if (dry) {
+                    const uint32_t *pw = (const uint32_t *)dcb_addr;
+                    bool has_draw = false;
+                    for (uint32_t i = 0; i < cmd->pm4_used; ) {
+                        uint32_t h = pw[i];
+                        if ((h >> 30) != 3) { i++; continue; }
+                        uint32_t op = (h >> 8) & 0xff;
+                        if (op == 0x27 || op == 0x2d || op == 0x35 || op == 0x26 || op == 0x2e) has_draw = true;
+                        i += ((h >> 16) & 0x3fff) + 2;
+                    }
+                    if (has_draw) {
+                        vk_ps4_log("QueueSubmit: DRY RUN, skipped cb with draw (dump %u)", (dump_n_shared - 1) % 8);
+                        continue;
+                    }
+                }
+            }
+#endif
             int32_t result = sceGnmSubmitCommandBuffers(
                 1, &dcb_addr, &cmd_size_bytes, NULL, NULL
             );
@@ -151,12 +199,13 @@ vk_ps4_QueueSubmit(VkQueue queue, uint32_t submitCount, const VkSubmitInfo *pSub
             if (!sem) continue;
             sem->signal_value++;
             sem->signaled = false;
+            vk_ps4_log("  signal sem %p label@%p -> %u", (void *)sem, (void *)sem->label, sem->signal_value);
             if (dev && dev->gnm_epilogue_cmd && sem->label) {
                 uint64_t label_addr = (uint64_t)(uintptr_t)sem->label;
                 uint32_t eop_bytes = vk_ps4_queue_emit_eop(
                     dev, label_addr, sem->signal_value
                 );
-                void *eop_addr = dev->gnm_epilogue_cmd;
+                void *eop_addr = dev->gnm_epilogue_cur;
                 int32_t result = sceGnmSubmitCommandBuffers(
                     1, &eop_addr, &eop_bytes, NULL, NULL
                 );
@@ -192,7 +241,7 @@ vk_ps4_QueueSubmit(VkQueue queue, uint32_t submitCount, const VkSubmitInfo *pSub
             uint32_t eop_bytes = vk_ps4_queue_emit_eop(
                 dev, label_addr, f->signal_value
             );
-            void *eop_addr = dev->gnm_epilogue_cmd;
+            void *eop_addr = dev->gnm_epilogue_cur;
             int32_t result = sceGnmSubmitCommandBuffers(
                 1, &eop_addr, &eop_bytes, NULL, NULL
             );
@@ -223,6 +272,7 @@ vk_ps4_QueueWaitIdle(VkQueue queue) {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     VkPs4Queue *q = (VkPs4Queue *)queue;
+    VK_PS4_TRACE_N(20, "QueueWaitIdle");
     /* With the EOP fence mechanism, QueueWaitIdle should wait for the last
      * submitted fence.  Since QueueSubmit is serialized and the GPU processes
      * command buffers in order, the last EOP write completing means all
@@ -235,21 +285,23 @@ vk_ps4_QueueWaitIdle(VkQueue queue) {
         /* Use the last dword of the epilogue buffer as the idle label.
          * The EOP packet (~6 dwords) is written at the start of the buffer,
          * so it won't overlap the label at the end. */
-        volatile uint32_t *idle_label =
-            (volatile uint32_t *)((uintptr_t)dev->gnm_epilogue_cmd +
-                (dev->gnm_epilogue_cmd_dwords - 1) * sizeof(uint32_t));
+        volatile uint32_t *idle_label = dev->gnm_idle_label;
         *idle_label = 0;
         uint64_t label_addr = (uint64_t)(uintptr_t)idle_label;
         uint32_t eop_bytes = vk_ps4_queue_emit_eop(dev, label_addr, 1);
-        void *eop_addr = dev->gnm_epilogue_cmd;
+        void *eop_addr = dev->gnm_epilogue_cur;
         int32_t result = sceGnmSubmitCommandBuffers(
             1, &eop_addr, &eop_bytes, NULL, NULL
         );
 #ifdef VK_USE_PLATFORM_PS4
         if (result == 0) {
             /* Poll until the GPU writes the label. */
+            uint64_t spins = 0;
             while (*idle_label != 1) {
-                /* spin */
+                if (++spins == 200000000ull) {
+                    vk_ps4_log("QueueWaitIdle: GPU has not written the idle label (=%u) yet",
+                               *idle_label);
+                }
             }
         }
 #else

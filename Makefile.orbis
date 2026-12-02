@@ -97,6 +97,11 @@ VK_PS4_SRCS := \
 
 VK_PS4_OBJS := $(VK_PS4_SRCS:.c=.orbis.o)
 
+# The on-disk shader cache keys entries on the psbc build, so rebuilding
+# libpsbc recompiles every shader instead of reusing stale binaries.
+src/vk_ps4_shader.orbis.o: $(PSBC_LIB)
+src/vk_ps4_shader.orbis.o: CFLAGS += -DVK_PS4_PSBC_STAMP=$(shell stat -c %Y $(PSBC_LIB) 2>/dev/null || echo 0)ull
+
 # === Output ===
 LIB_NAME := vulkan_ps4
 LIB_SHARED := lib$(LIB_NAME).so
@@ -178,9 +183,13 @@ self: $(TEST_SELF)
 pkg: $(PKG_CONTENT_ID).pkg
 
 # === Build rules ===
+# -MMD -MP: track header dependencies, so changing a struct in a header
+# rebuilds every object that uses it (stale layouts crashed at runtime).
 %.orbis.o: %.c
 	@echo "  CC $<"
-	@$(CC) $(CFLAGS) -c $< -o $@
+	@$(CC) $(CFLAGS) -MMD -MP -c $< -o $@
+
+-include $(wildcard src/*.orbis.d)
 
 # === Static library ===
 $(LIB_STATIC): $(VK_PS4_OBJS)

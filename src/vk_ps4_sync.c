@@ -26,7 +26,7 @@
 /* Get current time in nanoseconds (monotonic).
  * On host: clock_gettime(CLOCK_MONOTONIC).
  * On PS4: sceKernelGetProcessTime() returns microseconds. */
-static uint64_t vk_ps4_now_ns(void) {
+uint64_t vk_ps4_now_ns(void) {
 #ifndef __ORBIS__
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -37,7 +37,7 @@ static uint64_t vk_ps4_now_ns(void) {
 }
 
 /* Sleep for approximately `us` microseconds to avoid burning CPU. */
-static void vk_ps4_sleep_us(uint32_t us) {
+void vk_ps4_sleep_us(uint32_t us) {
 #ifdef __ORBIS__
     sceKernelUsleep(us);
 #else
@@ -69,6 +69,15 @@ static void vk_ps4_sync_free_label(GnmDirectMemory *mem) {
         sceGnmDirectMemoryRelease(mem);
     }
     memset(mem, 0, sizeof(*mem));
+}
+
+volatile uint64_t g_vkps4_dbg_copy[6];
+volatile uint64_t g_vkps4_dbg_vo_labels;
+void vk_ps4_dbg_dump_vo_labels(const char *where) {
+    const volatile uint32_t *l = (const volatile uint32_t *)(uintptr_t)g_vkps4_dbg_vo_labels;
+    if (!l) return;
+    vk_ps4_log("vo labels @%p (%s): %08x %08x | %08x %08x | %08x %08x | %08x %08x",
+               (void *)l, where, l[0], l[1], l[2], l[3], l[4], l[5], l[6], l[7]);
 }
 
 /* === Fence === */
@@ -116,10 +125,13 @@ vk_ps4_DestroyFence(VkDevice device, VkFence fence, const VkAllocationCallbacks 
 VKAPI_ATTR VkResult VKAPI_CALL
 vk_ps4_WaitForFences(VkDevice device, uint32_t fenceCount, const VkFence *pFences,
                      VkBool32 waitAll, uint64_t timeout) {
+    VK_PS4_PROF(WAITFENCE);
     if (!device || fenceCount == 0) {
         return VK_SUCCESS;
     }
 
+    VK_PS4_TRACE_N(20, "WaitForFences: count=%u all=%u timeout=%llu",
+                   fenceCount, (unsigned)waitAll, (unsigned long long)timeout);
     /* Compute deadline from timeout.  UINT64_MAX = infinite wait. */
     const uint64_t start = vk_ps4_now_ns();
     const uint64_t deadline_ns =
@@ -149,6 +161,10 @@ vk_ps4_WaitForFences(VkDevice device, uint32_t fenceCount, const VkFence *pFence
                 done = (gpu_val == f->signal_value);
             }
             if (done) {
+                VK_PS4_TRACE_N(30, "  fence %p done: signaled=%d label=%u want=%u", (void *)f,
+                               (int)f->signaled, f->label ? *f->label : 0u, f->signal_value);
+            }
+            if (done) {
                 signaled_count++;
                 if (!waitAll) {
                     return VK_SUCCESS;
@@ -172,6 +188,25 @@ vk_ps4_WaitForFences(VkDevice device, uint32_t fenceCount, const VkFence *pFence
          * - After that: sleep 1µs between polls */
         if (poll_count > 1000) {
             vk_ps4_sleep_us(1);
+        }
+        if (vk_ps4_now_ns() - start > 2000000000ull && !(poll_count & 0x80000000u)) {
+            VkPs4Fence *f0 = (VkPs4Fence *)pFences[0];
+            vk_ps4_log("WaitForFences: still waiting after 2s (count=%u label=%u want=%u signaled=%d)",
+                       fenceCount, f0 && f0->label ? *f0->label : 0u,
+                       f0 ? f0->signal_value : 0u, f0 ? (int)f0->signaled : -1);
+            poll_count |= 0x80000000u;
+            vk_ps4_dbg_dump_vo_labels("stall");
+            for (int k = 0; k < 2; k++) {
+                const uint8_t *cs = (const uint8_t *)(uintptr_t)g_vkps4_dbg_copy[k * 3];
+                const uint8_t *cd = (const uint8_t *)(uintptr_t)g_vkps4_dbg_copy[k * 3 + 1];
+                size_t cn = (size_t)g_vkps4_dbg_copy[k * 3 + 2];
+                if (cs && cd && cn) {
+                    vk_ps4_log("  %s copy %p->%p n=%zu landed=%d src[0..3]=%02x%02x%02x%02x dst[0..3]=%02x%02x%02x%02x",
+                               k ? "last" : "first", (void *)cs, (void *)cd, cn,
+                               memcmp(cs, cd, cn) == 0, cs[0], cs[1], cs[2], cs[3],
+                               cd[0], cd[1], cd[2], cd[3]);
+                }
+            }
         }
         poll_count++;
     }

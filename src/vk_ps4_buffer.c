@@ -9,6 +9,7 @@
 VKAPI_ATTR VkResult VKAPI_CALL
 vk_ps4_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
                     const VkAllocationCallbacks *pAllocator, VkBuffer *pBuffer) {
+    VK_PS4_PROF(CREATE);
     if (!device || !pCreateInfo || !pBuffer) {
         return VK_ERROR_INITIALIZATION_FAILED;
     }

@@ -26,6 +26,11 @@
  * An EVENT_WRITE_EOP packet is 6 dwords on GFX6-8; 64 dwords is plenty for
  * one EOP write plus NOP padding. */
 #define VK_PS4_GNM_EPILOGUE_CMD_DWORDS 64u
+/* The GPU reads an epilogue after sceGnmSubmitCommandBuffers returns, so each
+ * submit gets its own slot from a ring; reusing one buffer let a later submit
+ * overwrite an EOP fence write the GPU had not executed yet (fence never
+ * signaled -> WaitForFences hung).  The last slot holds the idle label. */
+#define VK_PS4_GNM_EPILOGUE_SLOTS 1024u
 
 /* Submit the GNM default-hardware-state preamble and mark the device as
  * GNM-initialized.  Returns VK_SUCCESS on success, an error otherwise.
@@ -92,7 +97,8 @@ static VkResult vk_ps4_device_init_gnm(VkPs4Device *dev) {
     /* Allocate the epilogue command buffer used by QueueSubmit for EOP
          * fence/semaphore signal writes.  Small and reused across submits. */
     const uint64_t epilogue_bytes =
-        (uint64_t)VK_PS4_GNM_EPILOGUE_CMD_DWORDS * sizeof(uint32_t);
+        (uint64_t)VK_PS4_GNM_EPILOGUE_CMD_DWORDS * sizeof(uint32_t) *
+        (VK_PS4_GNM_EPILOGUE_SLOTS + 1u);
     err = sceGnmDirectMemoryAllocate(
         &dev->gnm_epilogue_mem, epilogue_bytes, alignment,
         GNM_DIRECT_MEMORY_TYPE_WC_GARLIC, GNM_PROT_CPU_GPU_RW
@@ -105,6 +111,12 @@ static VkResult vk_ps4_device_init_gnm(VkPs4Device *dev) {
     }
     dev->gnm_epilogue_cmd = (uint32_t *)dev->gnm_epilogue_mem.mapped;
     dev->gnm_epilogue_cmd_dwords = VK_PS4_GNM_EPILOGUE_CMD_DWORDS;
+    dev->gnm_epilogue_slots = VK_PS4_GNM_EPILOGUE_SLOTS;
+    dev->gnm_epilogue_next = 0;
+    dev->gnm_epilogue_cur = dev->gnm_epilogue_cmd;
+    dev->gnm_idle_label = (volatile uint32_t *)(dev->gnm_epilogue_cmd +
+        (size_t)VK_PS4_GNM_EPILOGUE_SLOTS * VK_PS4_GNM_EPILOGUE_CMD_DWORDS);
+    *dev->gnm_idle_label = 0;
 
     /* Load the embedded clear pixel shader for tiled RT clears.
      * Copy the static binary to a malloc'd buffer (GPU-accessible on PS4)
@@ -112,7 +124,7 @@ static VkResult vk_ps4_device_init_gnm(VkPs4Device *dev) {
      * stage registers and shader code address. */
     {
 #include "../shaders/clear_ps_binary.h"
-        dev->clear_ps_binary = malloc(g_clear_ps_binary_size);
+        dev->clear_ps_binary = vk_ps4_alloc(NULL, g_clear_ps_binary_size, 256);
         if (dev->clear_ps_binary) {
             memcpy(dev->clear_ps_binary, g_clear_ps_binary, g_clear_ps_binary_size);
             GnmShaderMetadata meta;
@@ -120,6 +132,8 @@ static VkResult vk_ps4_device_init_gnm(VkPs4Device *dev) {
             GnmError gnm_err = sceGnmShaderBinaryGetMetadata(
                 dev->clear_ps_binary, g_clear_ps_binary_size, &meta
             );
+            if (gnm_err == GNM_ERROR_OK)
+                vk_ps4_place_shader_code(&meta, dev->clear_ps_binary, g_clear_ps_binary_size);
             if (gnm_err == GNM_ERROR_OK && meta.stage) {
                 const GnmPsShader *ps = (const GnmPsShader *)meta.stage;
                 dev->clear_ps_regs = ps->registers;
@@ -146,7 +160,7 @@ static VkResult vk_ps4_device_init_gnm(VkPs4Device *dev) {
  * Safe to call when gnm_initialized is false (no-op). */
 static void vk_ps4_device_finish_gnm(VkPs4Device *dev) {
     if (dev->clear_ps_binary) {
-        free(dev->clear_ps_binary);
+        vk_ps4_free(NULL, dev->clear_ps_binary);
         dev->clear_ps_binary = NULL;
         dev->clear_ps_ready = false;
     }

@@ -133,11 +133,13 @@ static void build_buffer_descriptor(GnmBuffer *gnm_buf, VkPs4Buffer *vk_buf,
 
     *gnm_buf = sceGnmCreateConstBuffer(gpu_addr, size);
 
-    /* For storage buffers, set stride to 0 (raw buffer) */
-    if (desc_type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
-        desc_type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC) {
-        gnm_buf->stride = 0;
-    }
+    /* psbc shaders are compiled by ACO, which addresses every UBO/SSBO as a
+     * raw byte buffer (RADV's layout): stride 0 and NUM_RECORDS in bytes.
+     * GNM's const-buffer layout (stride 16, records = size/16) makes the
+     * bounds check cut reads off after size/16 bytes. */
+    (void)desc_type;
+    gnm_buf->stride = 0;
+    gnm_buf->numrecords = size;
 }
 
 /* === Helper: build a GnmSampler from VkSamplerCreateInfo fields === */
@@ -251,6 +253,7 @@ vk_ps4_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
                             const VkWriteDescriptorSet *pDescriptorWrites,
                             uint32_t descriptorCopyCount,
                             const VkCopyDescriptorSet *pDescriptorCopies) {
+    VK_PS4_PROF(DESC);
     if (!device) return;
     VkPs4Device *dev = (VkPs4Device *)device;
     const VkAllocationCallbacks *alloc = &dev->allocator;
@@ -416,12 +419,108 @@ vk_ps4_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
     }
 }
 
+
+/* psbc (RADV-based) shaders read descriptor set 0 through one pointer
+ * (PTR_INDIRECTRESOURCETABLE): binding i lives at i * 64 bytes, with
+ * buffers as 16-byte V#, images as 32-byte T#, samplers as 16-byte S#, and a
+ * combined image+sampler as T# then S# (48 bytes); array elements follow
+ * each other.  Build that table inside the command buffer and point the
+ * stage's user-data register at it. */
+#define VK_PS4_PSBC_BINDING_STRIDE 64u
+
+static uint32_t psbc_desc_bytes(VkDescriptorType t) {
+    switch (t) {
+    case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+    case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:          return 32;
+    case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: return 48;
+    default:                                        return 16;
+    }
+}
+
+static void bind_psbc_table(VkPs4CommandBuffer *cmd, GnmShaderStage stage, uint32_t reg,
+                            VkPs4DescriptorSet *set, uint32_t dynamicOffsetCount,
+                            const uint32_t *pDynamicOffsets) {
+    if (!set) return;
+    uint32_t size = 0;
+    for (uint32_t bi = 0; bi < set->binding_count; bi++) {
+        const VkPs4DescriptorBinding *b = &set->bindings[bi];
+        if (!b->count) continue;
+        uint32_t end = b->binding_number * VK_PS4_PSBC_BINDING_STRIDE +
+                       psbc_desc_bytes(b->type) * b->count;
+        if (end > size) size = end;
+    }
+    if (!size) return;
+    uint8_t *table = (uint8_t *)sceGnmCmdAllocInside(&cmd->gnm_cmd, size, 256);
+    if (!table) {
+        vk_ps4_log("bind_psbc_table: no room for %u bytes", size);
+        return;
+    }
+    memset(table, 0, size);
+    uint32_t dyn = 0;
+    for (uint32_t bi = 0; bi < set->binding_count; bi++) {
+        const VkPs4DescriptorBinding *b = &set->bindings[bi];
+        if (!b->count) continue;
+        const uint32_t esz = psbc_desc_bytes(b->type);
+        const bool is_dynamic = b->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
+                                b->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
+        for (uint32_t e = 0; e < b->count; e++) {
+            uint8_t *dst = table + b->binding_number * VK_PS4_PSBC_BINDING_STRIDE + e * esz;
+            switch (b->type) {
+            case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+            case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+                if (b->textures) memcpy(dst, &b->textures[e], 32);
+                break;
+            case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+                if (b->textures) memcpy(dst, &b->textures[e], 32);
+                if (b->samplers) memcpy(dst + 32, &b->samplers[e], 16);
+                break;
+            case VK_DESCRIPTOR_TYPE_SAMPLER:
+                if (b->samplers) memcpy(dst, &b->samplers[e], 16);
+                break;
+            default:
+                if (b->buffers) {
+                    GnmBuffer v = b->buffers[e];
+                    if (is_dynamic && dyn < dynamicOffsetCount && pDynamicOffsets) {
+                        uint64_t a = ((uint64_t)v.baseaddresshi << 32) | v.baseaddress;
+                        a += pDynamicOffsets[dyn];
+                        v.baseaddress = (uint32_t)a;
+                        v.baseaddresshi = (uint32_t)(a >> 32) & 0xfff;
+                    }
+                    memcpy(dst, &v, 16);
+                    {   /* DEBUG: what uniform data does this draw read? (frames 300/301) */
+                        extern unsigned vk_ps4_dbg_frame;
+                        static unsigned dbg_n;
+                        if ((vk_ps4_dbg_frame == 199 || vk_ps4_dbg_frame == 200) && dbg_n < 120) {
+                            dbg_n++;
+                            uint64_t a = ((uint64_t)v.baseaddresshi << 32) | v.baseaddress;
+                            const float *f = (const float *)(uintptr_t)a;
+                            vk_ps4_log("DBGU f%u stage=%d bind=%u dyn=%d/%u off=%u va=0x%llx n=%u | %g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g",
+                                       vk_ps4_dbg_frame, (int)stage, b->binding_number, (int)is_dynamic, dynamicOffsetCount,
+                                       (is_dynamic && dyn < dynamicOffsetCount && pDynamicOffsets) ? pDynamicOffsets[dyn] : 0u,
+                                       (unsigned long long)a, v.numrecords,
+                                       f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7],
+                                       f[8], f[9], f[10], f[11], f[12], f[13], f[14], f[15]);
+                        }
+                    }
+                }
+                break;
+            }
+            if (is_dynamic) dyn++;
+        }
+    }
+    /* psbc table pointers are one SGPR (the high half is compiled in as
+     * address32_hi); a 64-bit write would clobber the next user SGPR. */
+    sceGnmDrawCmdSetUserData(&cmd->gnm_cmd, stage, reg, (uint32_t)(uintptr_t)table);
+    VK_PS4_TRACE_N(20, "bind_psbc_table: stage=%d reg=%u size=%u at %p", (int)stage, reg, size, (void *)table);
+}
+
 /* === vkCmdBindDescriptorSets === */
 VKAPI_ATTR void VKAPI_CALL
 vk_ps4_CmdBindDescriptorSets(VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint,
                               VkPipelineLayout layout, uint32_t firstSet, uint32_t setCount,
                               const VkDescriptorSet *pDescriptorSets, uint32_t dynamicOffsetCount,
                               const uint32_t *pDynamicOffsets) {
+    VK_PS4_PROF(BINDDESC);
     if (!commandBuffer || !pDescriptorSets) return;
     VkPs4CommandBuffer *cmd = (VkPs4CommandBuffer *)commandBuffer;
     VkPs4PipelineLayout *pl = (VkPs4PipelineLayout *)layout;
@@ -431,6 +530,9 @@ vk_ps4_CmdBindDescriptorSets(VkCommandBuffer commandBuffer, VkPipelineBindPoint 
 
     /* Get the current pipeline to access input usage slot tables */
     VkPs4Pipeline *pipe = cmd->current_pipeline;
+    VK_PS4_TRACE_N(30, "BindDescriptorSets: bp=%d first=%u count=%u dyn=%u pipe=%p vs_slots=%u ps_slots=%u",
+                   (int)pipelineBindPoint, firstSet, setCount, dynamicOffsetCount, (void *)pipe,
+                   pipe ? pipe->vs_input_usage_slot_count : 0u, pipe ? pipe->ps_input_usage_slot_count : 0u);
     if (!pipe) return;
 
     /* Get the appropriate input usage slot table */
@@ -497,6 +599,13 @@ vk_ps4_CmdBindDescriptorSets(VkCommandBuffer commandBuffer, VkPipelineBindPoint 
 
             for (uint32_t i = 0; i < slot_count; i++) {
                 const GnmInputUsageSlot *slot = &slots[i];
+                if (slot->usagetype == GNM_SHINPUTUSAGE_PTR_INDIRECTRESOURCETABLE) {
+                    if (firstSet == 0 && setCount > 0)
+                        bind_psbc_table(cmd, stage, slot->startregister,
+                                        (VkPs4DescriptorSet *)pDescriptorSets[0],
+                                        dynamicOffsetCount, pDynamicOffsets);
+                    continue;
+                }
                 uint32_t apislot = slot->apislot;
 
                 /* Find the binding across all bound sets.
@@ -630,6 +739,13 @@ vk_ps4_CmdBindDescriptorSets(VkCommandBuffer commandBuffer, VkPipelineBindPoint 
 
         for (uint32_t i = 0; i < slot_count; i++) {
             const GnmInputUsageSlot *slot = &slots[i];
+                if (slot->usagetype == GNM_SHINPUTUSAGE_PTR_INDIRECTRESOURCETABLE) {
+                    if (firstSet == 0 && setCount > 0)
+                        bind_psbc_table(cmd, stage, slot->startregister,
+                                        (VkPs4DescriptorSet *)pDescriptorSets[0],
+                                        dynamicOffsetCount, pDynamicOffsets);
+                    continue;
+                }
             uint32_t apislot = slot->apislot;
 
             VkPs4DescriptorBinding *b = NULL;

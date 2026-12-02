@@ -31,6 +31,7 @@ static bool vk_image_is_depth(const VkImageCreateInfo *ci) {
 VKAPI_ATTR VkResult VKAPI_CALL
 vk_ps4_CreateImage(VkDevice device, const VkImageCreateInfo *pCreateInfo,
                    const VkAllocationCallbacks *pAllocator, VkImage *pImage) {
+    VK_PS4_PROF(CREATE);
     if (!device || !pCreateInfo || !pImage) {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -109,10 +110,13 @@ vk_ps4_CreateImage(VkDevice device, const VkImageCreateInfo *pCreateInfo,
         drt_ci.numslices = pCreateInfo->arrayLayers;
         drt_ci.zfmt = zfmt;
         drt_ci.stencilfmt = sfmt;
-        drt_ci.tilemodehint = GNM_TM_DISPLAY_2D_THIN;
+        drt_ci.tilemodehint = GNM_TM_DEPTH_2D_THIN_64;   /* depth needs a depth tile mode; a colour one is rejected */
         drt_ci.mingpumode = gpu_mode;
         drt_ci.numfragments = 1;
         GnmError err = sceGnmCreateDepthRenderTarget(&img->gnm_drt, &drt_ci);
+        vk_ps4_log("CreateImage depth %ux%u vkfmt=%d zfmt=%d sfmt=%d -> err=%d",
+                   pCreateInfo->extent.width, pCreateInfo->extent.height,
+                   (int)pCreateInfo->format, (int)zfmt, (int)sfmt, (int)err);
         if (err != GNM_ERROR_OK) {
             /* Fallback: zeroed DRT, use texture path for size calc */
             memset(&img->gnm_drt, 0, sizeof(img->gnm_drt));
@@ -131,7 +135,8 @@ vk_ps4_CreateImage(VkDevice device, const VkImageCreateInfo *pCreateInfo,
         tex_ci.nummiplevels = mip_levels;
         tex_ci.numslices = pCreateInfo->arrayLayers;
         tex_ci.numfragments = 1;
-        tex_ci.tilemodehint = GNM_TM_DISPLAY_2D_THIN;
+        /* Match linear CP DMA uploads in vkCmdCopyBufferToImage. */
+        tex_ci.tilemodehint = GNM_TM_DISPLAY_LINEAR_ALIGNED;
         tex_ci.mingpumode = gpu_mode;
         sceGnmCreateTexture(&img->gnm_texture, &tex_ci);
     } else {
@@ -146,7 +151,8 @@ vk_ps4_CreateImage(VkDevice device, const VkImageCreateInfo *pCreateInfo,
         tex_ci.nummiplevels = mip_levels;
         tex_ci.numslices = pCreateInfo->arrayLayers;
         tex_ci.numfragments = 1;
-        tex_ci.tilemodehint = GNM_TM_DISPLAY_2D_THIN;
+        /* Match linear CP DMA uploads in vkCmdCopyBufferToImage. */
+        tex_ci.tilemodehint = GNM_TM_DISPLAY_LINEAR_ALIGNED;
         tex_ci.mingpumode = gpu_mode;
 
         GnmError err = sceGnmCreateTexture(&img->gnm_texture, &tex_ci);
@@ -175,7 +181,17 @@ vk_ps4_GetImageMemoryRequirements(VkDevice device, VkImage image, VkMemoryRequir
     if (!image || !pMemoryRequirements) return;
     VkPs4Image *img = (VkPs4Image *)image;
 
-    if (img->is_render_target) {
+    if (img->is_depth_target) {
+        /* Depth plane, then the stencil plane at its aligned offset. */
+        uint64_t size = 0;
+        uint32_t align = 0;
+        if (sceGnmDrtCalcByteSize(&size, &align, &img->gnm_drt) != GNM_ERROR_OK || !size) {
+            size = (uint64_t)img->create_info.extent.width * img->create_info.extent.height * 8;
+            align = 65536;
+        }
+        pMemoryRequirements->size = size;
+        pMemoryRequirements->alignment = align ? align : 256;
+    } else if (img->is_render_target) {
         uint64_t size = 0;
         uint32_t align = 0;
         sceGnmRtCalcByteSize(&size, &align, &img->gnm_rt);
@@ -228,6 +244,18 @@ vk_ps4_BindImageMemory(VkDevice device, VkImage image, VkDeviceMemory memory, Vk
 
     if (img->is_render_target) {
         sceGnmRtSetBaseAddr(&img->gnm_rt, gpu_addr);
+    } else if (img->is_depth_target) {
+        /* The depth target was created without memory: point both planes
+         * at it, or the DB reads and writes address 0. */
+        sceGnmDrtSetZReadAddress(&img->gnm_drt, gpu_addr);
+        sceGnmDrtSetZWriteAddress(&img->gnm_drt, gpu_addr);
+        uint64_t soff = 0;
+        if (sceGnmDrtCalcStencilByteOffset(&soff, &img->gnm_drt) == GNM_ERROR_OK) {
+            sceGnmDrtSetStencilReadAddress(&img->gnm_drt, (char *)gpu_addr + soff);
+            sceGnmDrtSetStencilWriteAddress(&img->gnm_drt, (char *)gpu_addr + soff);
+        }
+        sceGnmTexSetBaseAddress(&img->gnm_texture, gpu_addr);
+        vk_ps4_log("BindImageMemory depth %p stencil+0x%llx", gpu_addr, (unsigned long long)soff);
     } else {
         sceGnmTexSetBaseAddress(&img->gnm_texture, gpu_addr);
     }
@@ -238,6 +266,7 @@ vk_ps4_BindImageMemory(VkDevice device, VkImage image, VkDeviceMemory memory, Vk
 VKAPI_ATTR VkResult VKAPI_CALL
 vk_ps4_CreateImageView(VkDevice device, const VkImageViewCreateInfo *pCreateInfo,
                        const VkAllocationCallbacks *pAllocator, VkImageView *pImageView) {
+    VK_PS4_PROF(CREATE);
     if (!device || !pCreateInfo || !pImageView) {
         return VK_ERROR_INITIALIZATION_FAILED;
     }

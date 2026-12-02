@@ -10,6 +10,7 @@
 
 #include <string.h>
 #include <stdio.h>
+#include <sys/stat.h>
 
 #ifdef VK_PS4_HAVE_PSBC
 #include "psbc_compile.h"
@@ -147,10 +148,155 @@ vk_ps4_DestroyShaderModule(VkDevice device, VkShaderModule shaderModule, const V
 
 /* Helper: compile a shader module for a specific stage using libpsbc.
  * Called from pipeline creation. Returns the compiled binary and metadata. */
+/* SPI_SHADER_PGM_LO_* hold the code address >> 8, so shader code must start
+ * on a 256-byte boundary.  psbc binaries put the code after the file header
+ * (e.g. at +0x60), so the code inside an aligned allocation is NOT aligned and
+ * the GPU would start executing inside the header.  Copy the code, plus the
+ * constant data after it that the code reaches through s_getpc, into its own
+ * aligned GPU allocation and point the metadata at it.
+ * TODO: the copy lives as long as the process (not freed with the pipeline). */
+void vk_ps4_place_shader_code(GnmShaderMetadata *md, const void *binary, size_t size) {
+    if (!md || !md->shadercode || !binary) return;
+    uintptr_t code = (uintptr_t)md->shadercode;
+    if ((code & 0xff) == 0) return;
+    if (code < (uintptr_t)binary || code >= (uintptr_t)binary + size) return;
+    size_t n = (uintptr_t)binary + size - code;
+    void *gpu = vk_ps4_alloc(NULL, n, 256);
+    if (!gpu) return;
+    memcpy(gpu, (const void *)code, n);
+    md->shadercode = gpu;
+}
+
+/* Hash of a vertex input layout, mixed into the pipeline-cache key of vertex
+ * shaders: psbc compiles the attribute fetches into the VS. */
+uint64_t vk_ps4_vertex_input_hash(const VkPipelineVertexInputStateCreateInfo *vi) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    if (!vi) return 0;
+#define VKPS4_MIX(v) (h = (h ^ (uint64_t)(v)) * 0x100000001b3ull)
+    for (uint32_t i = 0; i < vi->vertexAttributeDescriptionCount; i++) {
+        const VkVertexInputAttributeDescription *a = &vi->pVertexAttributeDescriptions[i];
+        VKPS4_MIX(a->location); VKPS4_MIX(a->binding); VKPS4_MIX(a->format); VKPS4_MIX(a->offset);
+    }
+    for (uint32_t i = 0; i < vi->vertexBindingDescriptionCount; i++) {
+        const VkVertexInputBindingDescription *b = &vi->pVertexBindingDescriptions[i];
+        VKPS4_MIX(b->binding); VKPS4_MIX(b->stride); VKPS4_MIX(b->inputRate);
+    }
+#undef VKPS4_MIX
+    return h;
+}
+
+#ifdef VK_PS4_HAVE_PSBC
+/* ---- On-disk shader cache --------------------------------------------
+ * psbc compiles are what make the first seconds of an app slow, and the
+ * in-memory VkPipelineCache dies with the process.  Each compiled binary is
+ * also kept in a file named after a hash of everything that goes into the
+ * compile: the SPIR-V, the stage, the vertex input layout (fetches are
+ * compiled into the VS), the high half of the descriptor-table address, and
+ * a stamp of the psbc library and this file.  Change any of those and the
+ * key changes, so the shader compiles again; otherwise the binary is read
+ * back.  A second, differently-seeded hash and the SPIR-V size are stored in
+ * the file and checked on load, so a key collision can't feed in the wrong
+ * binary.  Delete the directory to force everything to recompile. */
+#ifndef VK_PS4_SHADER_CACHE_DIR
+#ifdef __ORBIS__
+#define VK_PS4_SHADER_CACHE_DIR "/data/vkps4_shadercache"
+#endif
+#endif
+#ifndef VK_PS4_PSBC_STAMP
+#define VK_PS4_PSBC_STAMP 0
+#endif
+#define VK_PS4_SHADER_CACHE_MAGIC 0x43535056u   /* "VPSC" */
+#define VK_PS4_SHADER_CACHE_FORMAT 1u
+
+typedef struct {
+    uint32_t magic, format;
+    uint64_t check;          /* second hash of the same inputs */
+    uint32_t spirv_size, binary_size;
+} VkPs4ShaderCacheHeader;
+
+typedef struct { uint64_t a, b; } VkPs4ShaderKey;
+
+static void key_mix(VkPs4ShaderKey *k, const void *data, size_t n) {
+    const uint8_t *p = (const uint8_t *)data;
+    for (size_t i = 0; i < n; i++) {
+        k->a = (k->a ^ p[i]) * 0x100000001b3ull;
+        k->b = (k->b ^ p[i]) * 0x00000100000001b3ull + 0x9e3779b97f4a7c15ull;
+        k->b ^= k->b >> 29;
+    }
+}
+
+static VkPs4ShaderKey shader_cache_key(const VkPs4ShaderModule *mod, const PsbcCompileOptions *opts) {
+    VkPs4ShaderKey k = { 0xcbf29ce484222325ull, 0x84222325cbf29ce4ull };
+    const uint64_t stamp = (uint64_t)VK_PS4_PSBC_STAMP;
+    const uint32_t fmt = VK_PS4_SHADER_CACHE_FORMAT;
+    key_mix(&k, &fmt, sizeof(fmt));
+    key_mix(&k, &stamp, sizeof(stamp));
+    key_mix(&k, __DATE__ __TIME__, sizeof(__DATE__ __TIME__));
+    key_mix(&k, &opts->target, sizeof(opts->target));
+    key_mix(&k, &opts->stage, sizeof(opts->stage));
+    key_mix(&k, &opts->optimise, sizeof(opts->optimise));
+    key_mix(&k, &opts->address32_hi, sizeof(opts->address32_hi));
+    key_mix(&k, opts->entrypoint, strlen(opts->entrypoint));
+    key_mix(&k, &opts->num_vertex_attribs, sizeof(opts->num_vertex_attribs));
+    if (opts->num_vertex_attribs)
+        key_mix(&k, opts->vertex_attribs, opts->num_vertex_attribs * sizeof(PsbcVertexAttrib));
+    key_mix(&k, mod->binary, mod->binary_size);
+    return k;
+}
+
+#ifdef VK_PS4_SHADER_CACHE_DIR
+static void shader_cache_path(char *out, size_t n, VkPs4ShaderKey k) {
+    snprintf(out, n, VK_PS4_SHADER_CACHE_DIR "/%016llx.bin", (unsigned long long)k.a);
+}
+
+/* Returns a vk_ps4_alloc'd binary, or NULL on a miss. */
+static void *shader_cache_load(VkPs4ShaderKey k, size_t spirv_size,
+                               const VkAllocationCallbacks *alloc, size_t *out_size) {
+    char path[160];
+    shader_cache_path(path, sizeof(path), k);
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    VkPs4ShaderCacheHeader h;
+    void *bin = NULL;
+    if (fread(&h, sizeof(h), 1, f) == 1 && h.magic == VK_PS4_SHADER_CACHE_MAGIC &&
+        h.format == VK_PS4_SHADER_CACHE_FORMAT && h.check == k.b &&
+        h.spirv_size == (uint32_t)spirv_size && h.binary_size > 0 &&
+        h.binary_size < (16u << 20)) {
+        bin = vk_ps4_alloc(alloc, h.binary_size, 16);
+        if (bin && fread(bin, 1, h.binary_size, f) != h.binary_size) {
+            vk_ps4_free(alloc, bin);
+            bin = NULL;
+        }
+        if (bin) *out_size = h.binary_size;
+    }
+    fclose(f);
+    return bin;
+}
+
+static void shader_cache_store(VkPs4ShaderKey k, size_t spirv_size,
+                               const void *bin, size_t size) {
+    static int dir_ready;
+    if (!dir_ready) { mkdir(VK_PS4_SHADER_CACHE_DIR, 0777); dir_ready = 1; }
+    char path[160], tmp[176];
+    shader_cache_path(path, sizeof(path), k);
+    /* Write a temp file and rename it, so a crash never leaves a torn entry. */
+    snprintf(tmp, sizeof(tmp), "%s.%lx.tmp", path, (unsigned long)(uintptr_t)&k);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) return;
+    VkPs4ShaderCacheHeader h = { VK_PS4_SHADER_CACHE_MAGIC, VK_PS4_SHADER_CACHE_FORMAT,
+                                 k.b, (uint32_t)spirv_size, (uint32_t)size };
+    bool ok = fwrite(&h, sizeof(h), 1, f) == 1 && fwrite(bin, 1, size, f) == size;
+    ok = (fclose(f) == 0) && ok;
+    if (!ok || rename(tmp, path) != 0) remove(tmp);
+}
+#endif
+#endif /* VK_PS4_HAVE_PSBC */
+
 VkResult vk_ps4_compile_shader_module(VkPs4ShaderModule *mod, VkShaderStageFlagBits stage,
                                       const VkAllocationCallbacks *alloc,
                                       void **out_binary, size_t *out_binary_size,
-                                      GnmShaderMetadata *out_metadata) {
+                                      GnmShaderMetadata *out_metadata,
+                                      const VkPipelineVertexInputStateCreateInfo *vi) {
     if (!mod || !mod->binary || mod->binary_size == 0) {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -165,6 +311,29 @@ VkResult vk_ps4_compile_shader_module(VkPs4ShaderModule *mod, VkShaderStageFlagB
     opts.target = PSBC_TARGET_PS4_BASE;
     opts.entrypoint = "main";
     opts.optimise = true;
+    /* Descriptor and vertex buffer tables are built in command buffers,
+     * which come from the onion pool; the shader gets their low 32 bits. */
+    opts.address32_hi = vk_ps4_onion_address32_hi();
+
+    /* Vertex shaders fetch their own inputs: give psbc the layout. */
+    PsbcVertexAttrib vattribs[32];
+    if (stage == VK_SHADER_STAGE_VERTEX_BIT && vi) {
+        uint32_t n = 0;
+        for (uint32_t i = 0; i < vi->vertexAttributeDescriptionCount && n < 32; i++) {
+            const VkVertexInputAttributeDescription *a = &vi->pVertexAttributeDescriptions[i];
+            uint32_t stride = 0, per_instance = 0;
+            for (uint32_t b = 0; b < vi->vertexBindingDescriptionCount; b++) {
+                if (vi->pVertexBindingDescriptions[b].binding == a->binding) {
+                    stride = vi->pVertexBindingDescriptions[b].stride;
+                    per_instance = vi->pVertexBindingDescriptions[b].inputRate == VK_VERTEX_INPUT_RATE_INSTANCE;
+                }
+            }
+            vattribs[n++] = (PsbcVertexAttrib){ a->location, a->binding, (uint32_t)a->format,
+                                                 a->offset, stride, per_instance };
+        }
+        opts.num_vertex_attribs = n;
+        opts.vertex_attribs = vattribs;
+    }
 
     /* Determine stage */
     const char *stage_name = "unknown";
@@ -180,6 +349,18 @@ VkResult vk_ps4_compile_shader_module(VkPs4ShaderModule *mod, VkShaderStageFlagB
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     vk_ps4_log("compile_shader: %s spirv=%zu bytes", stage_name, mod->binary_size);
+
+    void *binary_copy = NULL;
+    size_t binary_size = 0;
+#ifdef VK_PS4_SHADER_CACHE_DIR
+    const VkPs4ShaderKey key = shader_cache_key(mod, &opts);
+    binary_copy = shader_cache_load(key, mod->binary_size, alloc, &binary_size);
+    if (binary_copy) {
+        vk_ps4_log("compile_shader: %s disk cache hit %016llx (%zu bytes)", stage_name,
+                   (unsigned long long)key.a, binary_size);
+        goto have_binary;
+    }
+#endif
 
     /* Compile */
     PsbcShaderOutput output = {0};
@@ -197,32 +378,41 @@ VkResult vk_ps4_compile_shader_module(VkPs4ShaderModule *mod, VkShaderStageFlagB
     vk_ps4_log("compile_shader: %s OK binary=%zu bytes", stage_name, output.size);
 
     /* Copy the compiled binary */
-    void *binary_copy = vk_ps4_alloc(alloc, output.size, 16);
+    binary_copy = vk_ps4_alloc(alloc, output.size, 16);
     if (!binary_copy) {
         psbc_free_output(&output);
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
     memcpy(binary_copy, output.data, output.size);
+    binary_size = output.size;
+    psbc_free_output(&output);
+#ifdef VK_PS4_SHADER_CACHE_DIR
+    shader_cache_store(key, mod->binary_size, binary_copy, binary_size);
+#endif
 
+#ifdef VK_PS4_SHADER_CACHE_DIR
+have_binary:
+#endif
     *out_binary = binary_copy;
-    *out_binary_size = output.size;
+    *out_binary_size = binary_size;
 
     /* Extract metadata from the compiled binary */
     if (out_metadata) {
         GnmError gnm_err = sceGnmShaderBinaryGetMetadata(
-            binary_copy, output.size, out_metadata
+            binary_copy, binary_size, out_metadata
         );
         if (gnm_err != GNM_ERROR_OK) {
             /* Metadata extraction failed — zero out metadata to be safe */
             memset(out_metadata, 0, sizeof(*out_metadata));
         }
+        else vk_ps4_place_shader_code(out_metadata, binary_copy, binary_size);
     }
 
-    psbc_free_output(&output);
     return VK_SUCCESS;
 #else
     (void)stage;
     (void)out_metadata;
+    (void)vi;
     /* No libpsbc — return the raw SPIR-V (stub mode, won't work on real GPU) */
     *out_binary = mod->binary;
     *out_binary_size = mod->binary_size;
