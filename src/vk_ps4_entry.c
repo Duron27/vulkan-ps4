@@ -163,6 +163,8 @@ typedef struct VkPs4OnionBlock {
     int used;
     struct VkPs4OnionBlock *prev;
     struct VkPs4OnionBlock *next;
+    struct VkPs4OnionBlock *free_prev;
+    struct VkPs4OnionBlock *free_next;
 } VkPs4OnionBlock;
 
 static pthread_mutex_t g_onion_mtx = PTHREAD_MUTEX_INITIALIZER;
@@ -170,6 +172,22 @@ static GnmDirectMemory g_onion_mem;
 static uint8_t *g_onion_base = NULL;
 static size_t g_onion_size = 0;
 static VkPs4OnionBlock *g_onion_head = NULL;
+static VkPs4OnionBlock *g_onion_free_head = NULL;
+
+static void onion_free_push(VkPs4OnionBlock *b) {
+    b->free_prev = NULL;
+    b->free_next = g_onion_free_head;
+    if (g_onion_free_head) g_onion_free_head->free_prev = b;
+    g_onion_free_head = b;
+}
+
+static void onion_free_remove(VkPs4OnionBlock *b) {
+    if (b->free_prev) b->free_prev->free_next = b->free_next;
+    else if (g_onion_free_head == b) g_onion_free_head = b->free_next;
+    if (b->free_next) b->free_next->free_prev = b->free_prev;
+    b->free_prev = NULL;
+    b->free_next = NULL;
+}
 
 static void vk_ps4_onion_init_locked(void) {
     if (g_onion_base) return;
@@ -188,6 +206,8 @@ static void vk_ps4_onion_init_locked(void) {
     g_onion_head->used = 0;
     g_onion_head->prev = NULL;
     g_onion_head->next = NULL;
+    g_onion_free_head = NULL;
+    onion_free_push(g_onion_head);
     vk_ps4_log("onion_pool: allocated %llu bytes at %p",
                (unsigned long long)g_onion_size, (void *)g_onion_base);
 }
@@ -221,14 +241,14 @@ static void *vk_ps4_onion_alloc(size_t size, size_t alignment) {
         pthread_mutex_unlock(&g_onion_mtx);
         return NULL;
     }
-    for (VkPs4OnionBlock *b = g_onion_head; b; b = b->next) {
-        if (b->used) continue;
+    for (VkPs4OnionBlock *b = g_onion_free_head; b; b = b->free_next) {
         uintptr_t blk_start = (uintptr_t)b;
         uintptr_t payload = (blk_start + sizeof(VkPs4OnionBlock) + sizeof(void *) + alignment - 1)
                             & ~(uintptr_t)(alignment - 1);
         size_t needed = (size_t)((payload - blk_start) + size);
         needed = (needed + 255u) & ~(size_t)255u;
         if (b->size < needed) continue;
+        onion_free_remove(b);
         size_t rem = b->size - needed;
         if (rem >= 512) {
             VkPs4OnionBlock *nb = (VkPs4OnionBlock *)((uint8_t *)b + needed);
@@ -239,6 +259,7 @@ static void *vk_ps4_onion_alloc(size_t size, size_t alignment) {
             if (nb->next) nb->next->prev = nb;
             b->next = nb;
             b->size = needed;
+            onion_free_push(nb);
         }
         b->used = 1;
         ((VkPs4OnionBlock **)payload)[-1] = b;
@@ -259,6 +280,7 @@ static int vk_ps4_onion_free(void *ptr) {
     b->used = 0;
     if (b->next && !b->next->used) {
         VkPs4OnionBlock *n = b->next;
+        onion_free_remove(n);
         b->size += n->size;
         b->next = n->next;
         if (b->next) b->next->prev = b;
@@ -268,6 +290,8 @@ static int vk_ps4_onion_free(void *ptr) {
         pr->size += b->size;
         pr->next = b->next;
         if (pr->next) pr->next->prev = pr;
+    } else {
+        onion_free_push(b);
     }
     pthread_mutex_unlock(&g_onion_mtx);
     return 1;

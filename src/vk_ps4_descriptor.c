@@ -258,119 +258,124 @@ vk_ps4_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
     VkPs4Device *dev = (VkPs4Device *)device;
     const VkAllocationCallbacks *alloc = &dev->allocator;
 
-    /* Process writes */
+    /* Process writes (Vulkan allows a single write to spill across consecutive
+     * bindings in binding-number order when descriptorCount > b->count). */
     for (uint32_t i = 0; i < descriptorWriteCount; i++) {
         const VkWriteDescriptorSet *w = &pDescriptorWrites[i];
         VkPs4DescriptorSet *set = (VkPs4DescriptorSet *)w->dstSet;
         if (!set) continue;
 
-        VkPs4DescriptorBinding *b = find_binding(set, w->dstBinding);
-        if (!b || b->count == 0) continue;
+        uint32_t cur_binding = w->dstBinding;
+        uint32_t dst_start = w->dstArrayElement;
+        uint32_t remaining = w->descriptorCount;
+        uint32_t src_off = 0;
 
-        /* Ensure the binding has resource arrays allocated.
-         * AllocateDescriptorSets sets type/count/binding_number but doesn't
-         * allocate the resource arrays — that happens lazily here.
-         * Never overwrite b->count, b->binding_number, or b->type from the
-         * write — those come from the layout and are immutable. */
-        if (!b->resources_allocated) {
-            if (alloc_binding_resources(b, alloc) != VK_SUCCESS) {
+        while (remaining > 0) {
+            VkPs4DescriptorBinding *b = find_binding(set, cur_binding);
+            if (!b) break;
+            if (b->count == 0) {
+                cur_binding++;
+                dst_start = 0;
                 continue;
             }
-            b->resources_allocated = true;
-        }
+            if (dst_start >= b->count) {
+                dst_start -= b->count;
+                cur_binding++;
+                continue;
+            }
 
-        /* Clamp write range to binding array bounds (avoid underflow) */
-        uint32_t dst_start = w->dstArrayElement;
-        uint32_t count = w->descriptorCount;
-        if (dst_start >= b->count) continue;
-        if (dst_start + count > b->count) {
-            count = b->count - dst_start;
-        }
+            if (!b->resources_allocated) {
+                if (alloc_binding_resources(b, alloc) != VK_SUCCESS) {
+                    break;
+                }
+                b->resources_allocated = true;
+            }
 
-        /* Use b->type (layout-declared type) for the switch, not w->descriptorType.
-         * This prevents NULL deref if a second write uses a different type. */
-        switch (b->type) {
-        case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
-        case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
-        case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
-        case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC: {
-            for (uint32_t j = 0; j < count; j++) {
-                const VkDescriptorBufferInfo *bi = &w->pBufferInfo[j];
-                VkPs4Buffer *vk_buf = (VkPs4Buffer *)bi->buffer;
-                if (!vk_buf) {
-                    memset(&b->buffers[dst_start + j], 0, sizeof(GnmBuffer));
-                    continue;
+            uint32_t count = b->count - dst_start;
+            if (count > remaining) count = remaining;
+
+            /* Use b->type (layout-declared type) for the switch, not w->descriptorType.
+             * This prevents NULL deref if a second write uses a different type. */
+            switch (b->type) {
+            case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+            case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+            case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+            case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC: {
+                for (uint32_t j = 0; j < count; j++) {
+                    const VkDescriptorBufferInfo *bi = &w->pBufferInfo[src_off + j];
+                    VkPs4Buffer *vk_buf = (VkPs4Buffer *)bi->buffer;
+                    if (!vk_buf) {
+                        memset(&b->buffers[dst_start + j], 0, sizeof(GnmBuffer));
+                        continue;
+                    }
+                    build_buffer_descriptor(&b->buffers[dst_start + j], vk_buf,
+                                            bi->offset, bi->range, b->type);
                 }
-                build_buffer_descriptor(&b->buffers[dst_start + j], vk_buf,
-                                        bi->offset, bi->range, b->type);
+                break;
             }
-            break;
-        }
-        case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
-        case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
-        case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT: {
-            for (uint32_t j = 0; j < count; j++) {
-                const VkDescriptorImageInfo *ii = &w->pImageInfo[j];
-                VkPs4ImageView *view = (VkPs4ImageView *)ii->imageView;
-                if (view && view->image) {
-                    /* Use the view's GnmTexture descriptor for both regular
-                     * textures and render targets.  RT-as-texture is handled
-                     * in CreateImageView which builds a GnmTexture from the
-                     * GnmRenderTarget. */
-                    b->textures[dst_start + j] = view->gnm_view;
-                } else {
-                    memset(&b->textures[dst_start + j], 0, sizeof(GnmTexture));
+            case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+            case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+            case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT: {
+                for (uint32_t j = 0; j < count; j++) {
+                    const VkDescriptorImageInfo *ii = &w->pImageInfo[src_off + j];
+                    VkPs4ImageView *view = (VkPs4ImageView *)ii->imageView;
+                    if (view && view->image) {
+                        b->textures[dst_start + j] = view->gnm_view;
+                    } else {
+                        memset(&b->textures[dst_start + j], 0, sizeof(GnmTexture));
+                    }
                 }
+                break;
             }
-            break;
-        }
-        case VK_DESCRIPTOR_TYPE_SAMPLER: {
-            for (uint32_t j = 0; j < count; j++) {
-                const GnmSampler *s = (const GnmSampler *)w->pImageInfo[j].sampler;
-                if (s) {
-                    b->samplers[dst_start + j] = *s;
-                } else {
-                    memset(&b->samplers[dst_start + j], 0, sizeof(GnmSampler));
+            case VK_DESCRIPTOR_TYPE_SAMPLER: {
+                for (uint32_t j = 0; j < count; j++) {
+                    const GnmSampler *s = (const GnmSampler *)w->pImageInfo[src_off + j].sampler;
+                    if (s) {
+                        b->samplers[dst_start + j] = *s;
+                    } else {
+                        memset(&b->samplers[dst_start + j], 0, sizeof(GnmSampler));
+                    }
                 }
+                break;
             }
-            break;
-        }
-        case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: {
-            for (uint32_t j = 0; j < count; j++) {
-                const VkDescriptorImageInfo *ii = &w->pImageInfo[j];
-                VkPs4ImageView *view = (VkPs4ImageView *)ii->imageView;
-                const GnmSampler *s = (const GnmSampler *)ii->sampler;
-                if (view && view->image) {
-                    b->textures[dst_start + j] = view->gnm_view;
-                } else {
-                    memset(&b->textures[dst_start + j], 0, sizeof(GnmTexture));
+            case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: {
+                for (uint32_t j = 0; j < count; j++) {
+                    const VkDescriptorImageInfo *ii = &w->pImageInfo[src_off + j];
+                    VkPs4ImageView *view = (VkPs4ImageView *)ii->imageView;
+                    const GnmSampler *s = (const GnmSampler *)ii->sampler;
+                    if (view && view->image) {
+                        b->textures[dst_start + j] = view->gnm_view;
+                    } else {
+                        memset(&b->textures[dst_start + j], 0, sizeof(GnmTexture));
+                    }
+                    if (s) {
+                        b->samplers[dst_start + j] = *s;
+                    } else {
+                        memset(&b->samplers[dst_start + j], 0, sizeof(GnmSampler));
+                    }
                 }
-                if (s) {
-                    b->samplers[dst_start + j] = *s;
-                } else {
-                    memset(&b->samplers[dst_start + j], 0, sizeof(GnmSampler));
-                }
+                break;
             }
-            break;
-        }
-        case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
-        case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER: {
-            /* Texel buffer views: copy the GnmBuffer (V#) descriptor from
-             * each VkBufferView into the binding's buffer array.  The V#
-             * was built in CreateBufferView with the correct base address,
-             * format, stride, and num records. */
-            for (uint32_t j = 0; j < count; j++) {
-                VkPs4BufferView *bv = (VkPs4BufferView *)w->pTexelBufferView[j];
-                if (bv) {
-                    b->buffers[dst_start + j] = bv->gnm_buffer;
-                } else {
-                    memset(&b->buffers[dst_start + j], 0, sizeof(GnmBuffer));
+            case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+            case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER: {
+                for (uint32_t j = 0; j < count; j++) {
+                    VkPs4BufferView *bv = (VkPs4BufferView *)w->pTexelBufferView[src_off + j];
+                    if (bv) {
+                        b->buffers[dst_start + j] = bv->gnm_buffer;
+                    } else {
+                        memset(&b->buffers[dst_start + j], 0, sizeof(GnmBuffer));
+                    }
                 }
+                break;
             }
-            break;
-        }
-        default:
-            break;
+            default:
+                break;
+            }
+
+            src_off += count;
+            remaining -= count;
+            cur_binding++;
+            dst_start = 0;
         }
     }
 

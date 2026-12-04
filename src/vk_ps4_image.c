@@ -72,7 +72,7 @@ vk_ps4_CreateImage(VkDevice device, const VkImageCreateInfo *pCreateInfo,
             pCreateInfo->arrayLayers,  /* numslices */
             samples,                   /* numsamples */
             samples,                   /* numfragments */
-            GNM_TM_DISPLAY_2D_THIN,    /* tilemode */
+            GNM_TM_DISPLAY_LINEAR_ALIGNED, /* match linear textures & CP DMA copies */
             gpu_mode
         );
 

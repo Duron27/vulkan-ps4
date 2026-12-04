@@ -416,8 +416,10 @@ static void vk_ps4_clear_color_draw(VkPs4CommandBuffer *cmd,
     sceGnmDrawCmdSetPsShader(&cmd->gnm_cmd, &dev->clear_ps_regs);
     sceGnmDrawCmdSetEmbeddedVsShader(&cmd->gnm_cmd, GNM_EMBEDDED_VSH_FULLSCREEN, 0);
 
-    /* Draw a fullscreen triangle to clear the entire RT.
+    /* Draw a fullscreen rect (GNM_EMBEDDED_VSH_FULLSCREEN outputs the 3 corners
+     * of a RECTLIST, NOT an oversized triangle — TRILIST only covers half the screen!).
      * Reset instance count to 1 — VGT_INSTANCE_COUNT is sticky. */
+    sceGnmDrawCmdSetPrimitiveType(&cmd->gnm_cmd, GNM_PT_RECTLIST);
     sceGnmDrawCmdSetNumInstances(&cmd->gnm_cmd, 1);
     sceGnmDrawCmdDrawIndexAuto(&cmd->gnm_cmd, 3);
 }
@@ -450,7 +452,25 @@ static void vk_ps4_clear_color(VkPs4CommandBuffer *cmd,
  * Triggers the GCN lazy clear by doing a draw that accesses depth.
  * Temporarily enables depth write to guarantee the lazy clear fires,
  * even if the currently bound pipeline has depth disabled. */
-static void vk_ps4_clear_depth_draw(GnmCommandBuffer *cmd) {
+static void vk_ps4_clear_depth_draw(GnmCommandBuffer *cmd, uint32_t w, uint32_t h) {
+    /* Set a fullscreen viewport covering the depth target (the viewport
+     * register defaults to 0x0 on a fresh command buffer, which otherwise
+     * collapses the clear triangle to 0 pixels) and disable culling. */
+    if (w > 0 && h > 0) {
+        GnmSetViewportInfo vp_info;
+        vp_info.dmin = 0.0f;
+        vp_info.dmax = 1.0f;
+        vp_info.scale[0] = (float)w * 0.5f;
+        vp_info.scale[1] = (float)h * 0.5f;
+        vp_info.scale[2] = 0.5f;
+        vp_info.offset[0] = (float)w * 0.5f;
+        vp_info.offset[1] = (float)h * 0.5f;
+        vp_info.offset[2] = 0.5f;
+        sceGnmDrawCmdSetViewport(cmd, 0, &vp_info);
+        sceGnmDrawCmdSetScreenScissor(cmd, 0, 0, w, h);
+    }
+    vk_ps4_emit_context_reg(cmd, R_028814_PA_SU_SC_MODE_CNTL, 0);
+
     /* Temporarily enable depth write so the draw accesses the depth buffer.
      * This guarantees the lazy clear fires regardless of the bound pipeline's
      * depth state. DB_DEPTH_CONTROL is restored by the next CmdBindPipeline. */
@@ -467,12 +487,19 @@ static void vk_ps4_clear_depth_draw(GnmCommandBuffer *cmd) {
     sceGnmDrawCmdSetEmbeddedVsShader(cmd, GNM_EMBEDDED_VSH_FULLSCREEN, 0);
     sceGnmDrawCmdSetEmbeddedPsShader(cmd, GNM_EMBEDDED_PSH_DUMMY);
 
-    /* Draw a fullscreen triangle to trigger the lazy clear.
-     * Reset instance count to 1 — VGT_INSTANCE_COUNT is sticky and may
-     * have been set to a large value by a previous draw. */
-    sceGnmDrawCmdSetPrimitiveType(cmd, GNM_PT_TRILIST);
+    /* Draw a fullscreen rect to trigger the lazy clear across the ENTIRE depth buffer
+     * (GNM_EMBEDDED_VSH_FULLSCREEN outputs 3 corners of a RECTLIST; TRILIST only clears
+     * the top-left triangle!). Reset instance count to 1 — VGT_INSTANCE_COUNT is sticky. */
+    sceGnmDrawCmdSetPrimitiveType(cmd, GNM_PT_RECTLIST);
     sceGnmDrawCmdSetNumInstances(cmd, 1);
     sceGnmDrawCmdDrawIndexAuto(cmd, 3);
+
+    /* Immediately turn off DEPTH_CLEAR_ENABLE / STENCIL_CLEAR_ENABLE so
+     * subsequent draws inside the same render pass shade normally instead of
+     * running in DB clear mode. */
+    GnmDbRenderControl db_off;
+    memset(&db_off, 0, sizeof(db_off));
+    sceGnmDrawCmdSetDbRenderControl(cmd, &db_off);
 }
 
 /* Bind render targets for the current subpass.
@@ -783,6 +810,39 @@ vk_ps4_CreateCommandPool(VkDevice device, const VkCommandPoolCreateInfo *pCreate
     return VK_SUCCESS;
 }
 
+static void vk_ps4_cmd_free_pm4(const VkAllocationCallbacks *alloc, VkPs4CommandBuffer *cmd) {
+    if (!cmd) return;
+    if (cmd->pm4_mem.allocated) {
+        sceGnmDirectMemoryRelease(&cmd->pm4_mem);
+    } else if (cmd->pm4_buffer) {
+        vk_ps4_free(alloc, cmd->pm4_buffer);
+    }
+    cmd->pm4_buffer = NULL;
+    cmd->pm4_buffer_size = 0;
+}
+
+static bool vk_ps4_cmd_ensure_pm4(VkPs4CommandBuffer *cmd) {
+    if (cmd->pm4_buffer) return true;
+    const VkAllocationCallbacks *alloc = &cmd->device->allocator;
+    GnmError err = sceGnmDirectMemoryAllocate(
+        &cmd->pm4_mem, VK_PS4_CMD_BUFFER_SIZE, 64 * 1024,
+        0 /* WB_ONION */, GNM_PROT_CPU_GPU_RW
+    );
+    if (err == GNM_ERROR_OK && cmd->pm4_mem.mapped) {
+        cmd->pm4_buffer = (uint32_t *)cmd->pm4_mem.mapped;
+        cmd->pm4_buffer_size = VK_PS4_CMD_BUFFER_SIZE / sizeof(uint32_t);
+        memset(cmd->pm4_buffer, 0, VK_PS4_CMD_BUFFER_SIZE);
+        return true;
+    }
+    cmd->pm4_buffer = vk_ps4_alloc_zero(alloc, VK_PS4_CMD_BUFFER_SIZE, 256);
+    if (!cmd->pm4_buffer) {
+        cmd->pm4_buffer_size = 0;
+        return false;
+    }
+    cmd->pm4_buffer_size = VK_PS4_CMD_BUFFER_SIZE / sizeof(uint32_t);
+    return true;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 vk_ps4_DestroyCommandPool(VkDevice device, VkCommandPool commandPool, const VkAllocationCallbacks *pAllocator) {
     if (!device || !commandPool) return;
@@ -794,7 +854,7 @@ vk_ps4_DestroyCommandPool(VkDevice device, VkCommandPool commandPool, const VkAl
     for (uint32_t i = 0; i < pool->command_buffer_count; i++) {
         VkPs4CommandBuffer *cmd = pool->command_buffers[i];
         if (cmd) {
-            if (cmd->pm4_buffer) vk_ps4_free(alloc, cmd->pm4_buffer);
+            vk_ps4_cmd_free_pm4(alloc, cmd);
             vk_ps4_free(alloc, cmd);
             pool->command_buffers[i] = NULL;
         }
@@ -804,8 +864,7 @@ vk_ps4_DestroyCommandPool(VkDevice device, VkCommandPool commandPool, const VkAl
     /* Free all command buffers in the free list */
     for (uint32_t i = 0; i < pool->free_count; i++) {
         if (pool->free_list[i]) {
-            if (pool->free_list[i]->pm4_buffer)
-                vk_ps4_free(alloc, pool->free_list[i]->pm4_buffer);
+            vk_ps4_cmd_free_pm4(alloc, pool->free_list[i]);
             vk_ps4_free(alloc, pool->free_list[i]);
             pool->free_list[i] = NULL;
         }
@@ -843,7 +902,7 @@ vk_ps4_AllocateCommandBuffers(VkDevice device, const VkCommandBufferAllocateInfo
                 for (uint32_t j = 0; j < i; j++) {
                     VkPs4CommandBuffer *c = (VkPs4CommandBuffer *)pCommandBuffers[j];
                     if (c) {
-                        if (c->pm4_buffer) vk_ps4_free(alloc, c->pm4_buffer);
+                        vk_ps4_cmd_free_pm4(alloc, c);
                         vk_ps4_free(alloc, c);
                     }
                     pCommandBuffers[j] = VK_NULL_HANDLE;
@@ -851,6 +910,7 @@ vk_ps4_AllocateCommandBuffers(VkDevice device, const VkCommandBufferAllocateInfo
                 return VK_ERROR_OUT_OF_HOST_MEMORY;
             }
             cmd->pm4_buffer = NULL;
+            cmd->pm4_buffer_size = 0;
         }
 
         cmd->type = VK_PS4_OBJ_COMMAND_BUFFER;
@@ -861,27 +921,8 @@ vk_ps4_AllocateCommandBuffers(VkDevice device, const VkCommandBufferAllocateInfo
         cmd->is_begin = false;
         cmd->current_pipeline = NULL;
         cmd->vertex_binding_count = 0;
-
-        /* Allocate PM4 buffer if not reused */
-        if (!cmd->pm4_buffer) {
-            cmd->pm4_buffer_size = VK_PS4_CMD_BUFFER_SIZE / sizeof(uint32_t);
-            cmd->pm4_buffer = vk_ps4_alloc_zero(alloc, cmd->pm4_buffer_size * sizeof(uint32_t), 256);
-            if (!cmd->pm4_buffer) {
-                vk_ps4_free(alloc, cmd);
-                for (uint32_t j = 0; j < i; j++) {
-                    VkPs4CommandBuffer *c = (VkPs4CommandBuffer *)pCommandBuffers[j];
-                    if (c) {
-                        if (c->pm4_buffer) vk_ps4_free(alloc, c->pm4_buffer);
-                        vk_ps4_free(alloc, c);
-                    }
-                    pCommandBuffers[j] = VK_NULL_HANDLE;
-                }
-                return VK_ERROR_OUT_OF_HOST_MEMORY;
-            }
-        } else {
-            /* Reused buffer — clear the PM4 contents */
-            memset(cmd->pm4_buffer, 0, cmd->pm4_buffer_size * sizeof(uint32_t));
-        }
+        /* PM4 backing store is allocated lazily in vkBeginCommandBuffer so apps
+         * that pre-allocate a pool of command buffers do not exhaust memory. */
         cmd->pm4_used = 0;
 
         /* Register in pool for cleanup. If pool is full, fail to avoid leak. */
@@ -889,7 +930,7 @@ vk_ps4_AllocateCommandBuffers(VkDevice device, const VkCommandBufferAllocateInfo
             if (pool->command_buffer_count < VK_PS4_MAX_COMMAND_BUFFERS_PER_POOL) {
                 pool->command_buffers[pool->command_buffer_count++] = cmd;
             } else {
-                vk_ps4_free(alloc, cmd->pm4_buffer);
+                vk_ps4_cmd_free_pm4(alloc, cmd);
                 vk_ps4_free(alloc, cmd);
                 for (uint32_t j = 0; j < i; j++) {
                     VkPs4CommandBuffer *c = (VkPs4CommandBuffer *)pCommandBuffers[j];
@@ -900,7 +941,7 @@ vk_ps4_AllocateCommandBuffers(VkDevice device, const VkCommandBufferAllocateInfo
                                 break;
                             }
                         }
-                        if (c->pm4_buffer) vk_ps4_free(alloc, c->pm4_buffer);
+                        vk_ps4_cmd_free_pm4(alloc, c);
                         vk_ps4_free(alloc, c);
                     }
                     pCommandBuffers[j] = VK_NULL_HANDLE;
@@ -946,7 +987,7 @@ vk_ps4_FreeCommandBuffers(VkDevice device, VkCommandPool commandPool,
         if (pool && pool->free_count < VK_PS4_MAX_COMMAND_BUFFERS_PER_POOL) {
             pool->free_list[pool->free_count++] = cmd;
         } else {
-            if (cmd->pm4_buffer) vk_ps4_free(alloc, cmd->pm4_buffer);
+            vk_ps4_cmd_free_pm4(alloc, cmd);
             vk_ps4_free(alloc, cmd);
         }
     }
@@ -958,7 +999,7 @@ vk_ps4_BeginCommandBuffer(VkCommandBuffer commandBuffer, const VkCommandBufferBe
     (void)pBeginInfo;
     if (!commandBuffer) return VK_ERROR_INITIALIZATION_FAILED;
     VkPs4CommandBuffer *cmd = (VkPs4CommandBuffer *)commandBuffer;
-    if (!cmd->pm4_buffer) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!vk_ps4_cmd_ensure_pm4(cmd)) return VK_ERROR_OUT_OF_HOST_MEMORY;
 
     /* Initialize GnmCommandBuffer with the PM4 buffer */
     cmd->gnm_cmd = sceGnmCmdInit(
@@ -1038,8 +1079,7 @@ vk_ps4_ResetCommandPool(VkDevice device, VkCommandPool commandPool, VkCommandPoo
     /* Free all command buffers in the free list */
     for (uint32_t i = 0; i < pool->free_count; i++) {
         if (pool->free_list[i]) {
-            if (pool->free_list[i]->pm4_buffer)
-                vk_ps4_free(alloc, pool->free_list[i]->pm4_buffer);
+            vk_ps4_cmd_free_pm4(alloc, pool->free_list[i]);
             vk_ps4_free(alloc, pool->free_list[i]);
             pool->free_list[i] = NULL;
         }
@@ -1059,8 +1099,7 @@ vk_ps4_TrimCommandPool(VkDevice device, VkCommandPool commandPool, VkCommandPool
     /* Free all command buffers in the free list — they're not in use */
     for (uint32_t i = 0; i < pool->free_count; i++) {
         if (pool->free_list[i]) {
-            if (pool->free_list[i]->pm4_buffer)
-                vk_ps4_free(alloc, pool->free_list[i]->pm4_buffer);
+            vk_ps4_cmd_free_pm4(alloc, pool->free_list[i]);
             vk_ps4_free(alloc, pool->free_list[i]);
             pool->free_list[i] = NULL;
         }
@@ -2038,6 +2077,20 @@ vk_ps4_CmdUpdateBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
     }
 }
 
+static uint32_t vk_ps4_image_gpa_pitch(VkPs4Image *img, uint32_t mip, uint32_t fallback_pitch) {
+    if (!img || img->is_depth_target) return fallback_pitch;
+    GpaTextureInfo tinfo = img->is_render_target
+        ? sceGnmRtBuildInfo(&img->gnm_rt)
+        : sceGnmTexBuildInfo(&img->gnm_texture);
+    GpaTilingParams tp = {0};
+    GpaSurfaceInfo si = {0};
+    if (sceGpaTpInit(&tp, &tinfo, mip, 0) == GPA_ERR_OK &&
+        sceGpaComputeSurfaceInfo(&si, &tp) == GPA_ERR_OK && si.pitch > 0) {
+        return vk_format_row_size(img->create_info.format, si.pitch);
+    }
+    return fallback_pitch;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 vk_ps4_CmdCopyImage(VkCommandBuffer commandBuffer, VkImage srcImage, VkImageLayout srcImageLayout,
                     VkImage dstImage, VkImageLayout dstImageLayout,
@@ -2048,9 +2101,18 @@ vk_ps4_CmdCopyImage(VkCommandBuffer commandBuffer, VkImage srcImage, VkImageLayo
     VkPs4Image *dst = (VkPs4Image *)dstImage;
     if (!src || !dst) return;
 
-    /* Linear-to-linear image copy via per-row CopyMemory.
-     * Tiled texture copies require a shader-based blit or CP DMA with
-     * surface info — deferred to a future shader-blit phase. */
+    uint64_t src_ptr = vk_ps4_image_base(src);
+    uint64_t dst_ptr = vk_ps4_image_base(dst);
+    if (!src_ptr || !dst_ptr) return;
+
+    /* If copying from a render target, flush CB/DB caches to memory first so
+     * CP DMA reads the rendered pixels rather than stale RAM. */
+    if (src->is_render_target || src->is_depth_target) {
+        cmd->dma_dirty = true;
+        vk_ps4_flush_dma_writes(cmd);
+    }
+
+    /* Linear-to-linear image copy via per-row CopyMemory. */
     for (uint32_t i = 0; i < regionCount; i++) {
         const VkImageCopy *r = &pRegions[i];
 
@@ -2065,10 +2127,13 @@ vk_ps4_CmdCopyImage(VkCommandBuffer commandBuffer, VkImage srcImage, VkImageLayo
         if (src_mip_w == 0) src_mip_w = 1;
         if (dst_mip_w == 0) dst_mip_w = 1;
 
-        /* For compressed formats, pitch = (width/4) * bytes_per_block.
-         * For uncompressed, pitch = width * bpp. */
-        uint32_t src_pitch = vk_format_row_size(src->create_info.format, src_mip_w);
-        uint32_t dst_pitch = vk_format_row_size(dst->create_info.format, dst_mip_w);
+        /* Use actual GNM/GPA hardware pitch so padded linear surfaces match. */
+        uint32_t src_pitch = vk_ps4_image_gpa_pitch(
+            src, r->srcSubresource.mipLevel,
+            vk_format_row_size(src->create_info.format, src_mip_w));
+        uint32_t dst_pitch = vk_ps4_image_gpa_pitch(
+            dst, r->dstSubresource.mipLevel,
+            vk_format_row_size(dst->create_info.format, dst_mip_w));
         uint32_t copy_width = vk_format_row_size(src->create_info.format, r->extent.width);
         uint32_t copy_height = compressed ? (r->extent.height + 3) / 4 : r->extent.height;
         /* Depth/array slice count — iterate over all slices in the region.
@@ -2085,11 +2150,6 @@ vk_ps4_CmdCopyImage(VkCommandBuffer commandBuffer, VkImage srcImage, VkImageLayo
         uint32_t num_layers = (src_layers < dst_layers) ? src_layers : dst_layers;
         if (num_layers == 0) num_layers = 1;
 
-        /* Slice pitch: for 3D textures, each depth slice is a full 2D image.
-         * For array textures, each array layer is a full 2D image.
-         * For cubemaps, each face is a full 2D image.
-         * Memory layout: layer 0 depth 0, layer 0 depth 1, ..., layer 1 depth 0, ...
-         * So the offset for (layer, z) is ((baseArrayLayer + layer) * depth + z) * slice_size. */
         uint64_t src_slice_size = (uint64_t)src_pitch * copy_height;
         uint64_t dst_slice_size = (uint64_t)dst_pitch * copy_height;
 
@@ -2099,12 +2159,18 @@ vk_ps4_CmdCopyImage(VkCommandBuffer commandBuffer, VkImage srcImage, VkImageLayo
                     (uint64_t)((r->srcSubresource.baseArrayLayer + layer) * r->extent.depth + z) * src_slice_size;
                 uint64_t dst_slice_off =
                     (uint64_t)((r->dstSubresource.baseArrayLayer + layer) * r->extent.depth + z) * dst_slice_size;
-                for (uint32_t y = 0; y < copy_height; y++) {
-                    if (src->memory && dst->memory &&
-                        src->memory->gnm_mem.mapped && dst->memory->gnm_mem.mapped) {
-                        /* For compressed formats, offsets are in blocks (4x4).
-                         * srcOffset.x/y are in pixels, so divide by 4 for block offsets.
-                         * Use floor division — the spec requires block-aligned offsets. */
+                if (src_pitch == copy_width && dst_pitch == copy_width &&
+                    r->srcOffset.x == 0 && r->dstOffset.x == 0) {
+                    uint64_t src_addr = (uint64_t)src_ptr +
+                                        (uint64_t)(compressed ? (r->srcOffset.y / 4) : r->srcOffset.y) * src_pitch +
+                                        src_slice_off;
+                    uint64_t dst_addr = (uint64_t)dst_ptr +
+                                        (uint64_t)(compressed ? (r->dstOffset.y / 4) : r->dstOffset.y) * dst_pitch +
+                                        dst_slice_off;
+                    sceGnmDrawCmdCopyMemory(&cmd->gnm_cmd, dst_addr, src_addr,
+                                            (uint64_t)copy_width * copy_height);
+                } else {
+                    for (uint32_t y = 0; y < copy_height; y++) {
                         uint32_t src_x_bytes = compressed
                             ? (r->srcOffset.x / 4) * bpp
                             : r->srcOffset.x * bpp;
@@ -2117,13 +2183,11 @@ vk_ps4_CmdCopyImage(VkCommandBuffer commandBuffer, VkImage srcImage, VkImageLayo
                         uint32_t dst_y_pitch = compressed
                             ? ((r->dstOffset.y / 4) + y) * dst_pitch
                             : (r->dstOffset.y + y) * dst_pitch;
-                        uint64_t src_addr = (uint64_t)src->memory->gnm_mem.mapped +
-                                            src->memory_offset +
+                        uint64_t src_addr = (uint64_t)src_ptr +
                                             (uint64_t)src_y_pitch +
                                             (uint64_t)src_x_bytes +
                                             src_slice_off;
-                        uint64_t dst_addr = (uint64_t)dst->memory->gnm_mem.mapped +
-                                            dst->memory_offset +
+                        uint64_t dst_addr = (uint64_t)dst_ptr +
                                             (uint64_t)dst_y_pitch +
                                             (uint64_t)dst_x_bytes +
                                             dst_slice_off;
@@ -2242,17 +2306,12 @@ vk_ps4_CmdCopyBufferToImage(VkCommandBuffer commandBuffer, VkBuffer srcBuffer, V
         uint32_t dst_mip_h = dst->create_info.extent.height >> mip;
         if (dst_mip_h == 0) dst_mip_h = 1;
         uint32_t dst_mip_h_rows = compressed ? (dst_mip_h + 3) / 4 : dst_mip_h;
-        uint32_t dst_pitch = vk_format_row_size(dst->create_info.format, dst_mip_w);
+        uint32_t dst_pitch = vk_ps4_image_gpa_pitch(
+            dst, mip, vk_format_row_size(dst->create_info.format, dst_mip_w));
         bool use_gpa = !dst->is_render_target && !dst->is_depth_target;
         GpaTextureInfo dst_tinfo;
         if (use_gpa) {
             dst_tinfo = sceGnmTexBuildInfo(&dst->gnm_texture);
-            GpaTilingParams tp = {0};
-            GpaSurfaceInfo si = {0};
-            if (sceGpaTpInit(&tp, &dst_tinfo, mip, 0) == GPA_ERR_OK &&
-                sceGpaComputeSurfaceInfo(&si, &tp) == GPA_ERR_OK && si.pitch > 0) {
-                dst_pitch = vk_format_row_size(dst->create_info.format, si.pitch);
-            }
         }
 
         uint64_t src_base = (uint64_t)src->memory->gnm_mem.mapped +
@@ -2333,6 +2392,11 @@ vk_ps4_CmdCopyImageToBuffer(VkCommandBuffer commandBuffer, VkImage srcImage, VkI
     if (!src || !dst || !src->memory || !dst->memory) return;
     if (!src->memory->gnm_mem.mapped || !dst->memory->gnm_mem.mapped) return;
 
+    if (src->is_render_target || src->is_depth_target) {
+        cmd->dma_dirty = true;
+        vk_ps4_flush_dma_writes(cmd);
+    }
+
     for (uint32_t i = 0; i < regionCount; i++) {
         const VkBufferImageCopy *r = &pRegions[i];
         uint32_t bpp = vk_format_to_bpp(src->create_info.format);
@@ -2340,10 +2404,13 @@ vk_ps4_CmdCopyImageToBuffer(VkCommandBuffer commandBuffer, VkImage srcImage, VkI
         /* Use mip-level-specific dimensions for src pitch */
         uint32_t src_mip_w = src->create_info.extent.width >> r->imageSubresource.mipLevel;
         if (src_mip_w == 0) src_mip_w = 1;
-        uint32_t src_pitch = vk_format_row_size(src->create_info.format, src_mip_w);
-        uint32_t dst_pitch = r->bufferRowLength * bpp;
-        if (dst_pitch == 0) dst_pitch = src_pitch;
+        uint32_t src_pitch = vk_ps4_image_gpa_pitch(
+            src, r->imageSubresource.mipLevel,
+            vk_format_row_size(src->create_info.format, src_mip_w));
         uint32_t copy_width = vk_format_row_size(src->create_info.format, r->imageExtent.width);
+        uint32_t dst_pitch = r->bufferRowLength
+            ? vk_format_row_size(src->create_info.format, r->bufferRowLength)
+            : copy_width;
         uint32_t copy_height = compressed ? (r->imageExtent.height + 3) / 4 : r->imageExtent.height;
 
         uint64_t src_base = (uint64_t)src->memory->gnm_mem.mapped +
@@ -2542,7 +2609,9 @@ vk_ps4_CmdBeginRenderPass(VkCommandBuffer commandBuffer, const VkRenderPassBegin
                 sceGnmDrawCmdSetDbRenderControl(&cmd->gnm_cmd, &db_ctrl);
 
                 /* Trigger the lazy clear with a fullscreen draw. */
-                vk_ps4_clear_depth_draw(&cmd->gnm_cmd);
+                vk_ps4_clear_depth_draw(&cmd->gnm_cmd,
+                    view->image->create_info.extent.width,
+                    view->image->create_info.extent.height);
 
             } else if (view->image->is_render_target) {
                 const VkClearColorValue *cc =
@@ -2684,7 +2753,9 @@ vk_ps4_CmdNextSubpass(VkCommandBuffer commandBuffer, VkSubpassContents contents)
                         db_ctrl.depthclearenable = has_depth ? 1 : 0;
                         db_ctrl.stencilclearenable = has_stencil ? 1 : 0;
                         sceGnmDrawCmdSetDbRenderControl(&cmd->gnm_cmd, &db_ctrl);
-                        vk_ps4_clear_depth_draw(&cmd->gnm_cmd);
+                        vk_ps4_clear_depth_draw(&cmd->gnm_cmd,
+                            view->image->create_info.extent.width,
+                            view->image->create_info.extent.height);
                     }
                 }
             }
@@ -2716,7 +2787,9 @@ vk_ps4_CmdNextSubpass(VkCommandBuffer commandBuffer, VkSubpassContents contents)
                         db_ctrl.depthclearenable = has_depth ? 1 : 0;
                         db_ctrl.stencilclearenable = has_stencil ? 1 : 0;
                         sceGnmDrawCmdSetDbRenderControl(&cmd->gnm_cmd, &db_ctrl);
-                        vk_ps4_clear_depth_draw(&cmd->gnm_cmd);
+                        vk_ps4_clear_depth_draw(&cmd->gnm_cmd,
+                            view->image->create_info.extent.width,
+                            view->image->create_info.extent.height);
                     }
                 }
             }
@@ -2980,7 +3053,9 @@ vk_ps4_CmdClearDepthStencilImage(VkCommandBuffer commandBuffer, VkImage image, V
         0, 0,
         img->create_info.extent.width,
         img->create_info.extent.height);
-    vk_ps4_clear_depth_draw(&cmd->gnm_cmd);
+    vk_ps4_clear_depth_draw(&cmd->gnm_cmd,
+        img->create_info.extent.width,
+        img->create_info.extent.height);
 
     /* Iterate ranges to validate bounds (API contract). The lazy clear
      * covers the entire target regardless of ranges. */
@@ -3044,7 +3119,17 @@ vk_ps4_CmdClearAttachments(VkCommandBuffer commandBuffer, uint32_t attachmentCou
                     rect->rect.offset.x + rect->rect.extent.width,
                     rect->rect.offset.y + rect->rect.extent.height);
             }
-            vk_ps4_clear_depth_draw(&cmd->gnm_cmd);
+            {
+                uint32_t cw = cmd->current_render_pass.framebuffer
+                    ? cmd->current_render_pass.framebuffer->width
+                    : cmd->current_render_pass.render_area.offset.x +
+                      cmd->current_render_pass.render_area.extent.width;
+                uint32_t ch = cmd->current_render_pass.framebuffer
+                    ? cmd->current_render_pass.framebuffer->height
+                    : cmd->current_render_pass.render_area.offset.y +
+                      cmd->current_render_pass.render_area.extent.height;
+                vk_ps4_clear_depth_draw(&cmd->gnm_cmd, cw, ch);
+            }
 
             /* Restore scissor to render area */
             if (cmd->current_render_pass.pass) {

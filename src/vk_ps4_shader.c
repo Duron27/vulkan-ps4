@@ -206,7 +206,7 @@ uint64_t vk_ps4_vertex_input_hash(const VkPipelineVertexInputStateCreateInfo *vi
 #define VK_PS4_PSBC_STAMP 0
 #endif
 #define VK_PS4_SHADER_CACHE_MAGIC 0x43535056u   /* "VPSC" */
-#define VK_PS4_SHADER_CACHE_FORMAT 1u
+#define VK_PS4_SHADER_CACHE_FORMAT 2u
 
 typedef struct {
     uint32_t magic, format;

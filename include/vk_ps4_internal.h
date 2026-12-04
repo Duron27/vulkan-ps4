@@ -240,7 +240,8 @@ struct VkPs4CommandBuffer {
     /* GNM command buffer — the actual PM4 packet storage */
     GnmCommandBuffer gnm_cmd;
     bool dma_dirty;            /* CP DMA wrote memory since the last cache invalidate */
-    uint32_t *pm4_buffer;      /* backing store */
+    uint32_t *pm4_buffer;      /* backing store (lazily allocated on BeginCommandBuffer) */
+    GnmDirectMemory pm4_mem;   /* WB_ONION direct memory backing pm4_buffer */
     uint32_t pm4_buffer_size;  /* in dwords */
     uint32_t pm4_used;         /* in dwords */
     bool is_recording;
