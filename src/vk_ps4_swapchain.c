@@ -209,6 +209,77 @@ vk_ps4_GetSwapchainImagesKHR(VkDevice device, VkSwapchainKHR swapchain,
     return VK_SUCCESS;
 }
 
+/* Asynchronous presents. vkQueuePresentKHR waited on the CPU for the frame's
+ * rendering and then for the flip itself (sceGnmVideoOutSubmitFlipAndWait),
+ * up to a vblank, on the caller's thread -- for an emulator that thread is
+ * the one feeding the GPU, and the wait was a sixth of its time. The flip
+ * now happens on a thread of its own; AcquireNextImageKHR waits for an image
+ * the flips have released. VK_PS4_SYNC_FLIP=1: the old blocking present. */
+#include <pthread.h>
+#include <stdlib.h>
+typedef struct { VkPs4Swapchain *sc; uint32_t idx; volatile uint32_t *label; uint32_t value; } FlipReq;
+static FlipReq g_flipq[8];
+static unsigned g_flip_head, g_flip_tail;
+static pthread_mutex_t g_flip_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_flip_cv = PTHREAD_COND_INITIALIZER;
+static int g_flip_async = -1;
+
+static void *vk_ps4_flip_thread(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        FlipReq r;
+        pthread_mutex_lock(&g_flip_mu);
+        while (g_flip_head == g_flip_tail)
+            pthread_cond_wait(&g_flip_cv, &g_flip_mu);
+        r = g_flipq[g_flip_tail % 8];
+        pthread_mutex_unlock(&g_flip_mu);
+        if (r.label) {
+            const uint64_t t0 = vk_ps4_now_ns();
+            while (*r.label != r.value) {
+                if (vk_ps4_now_ns() - t0 > 500000000ull) {
+                    fprintf(stderr, "[vk-ps4] async flip: frame not done after 500 ms (label %u want %u), flipping\n",
+                            (unsigned)*r.label, (unsigned)r.value);
+                    break;
+                }
+                vk_ps4_sleep_us(50);
+            }
+        }
+        GnmError e = sceGnmVideoOutSubmitFlipAndWait(&r.sc->video_out, r.idx,
+                                                      (int64_t)r.sc->video_out.frame,
+                                                      GNM_VIDEO_OUT_FLIP_VSYNC);
+        if (e != GNM_ERROR_OK)
+            vk_ps4_log("async flip: SubmitFlip FAILED 0x%08x (img=%u)", (unsigned)e, r.idx);
+        r.sc->video_out.frame++;
+        vk_ps4_prof_frame();
+        __atomic_store_n(&r.sc->image_in_flight[r.idx], false, __ATOMIC_RELEASE);
+        r.sc->image_fences[r.idx] = NULL;
+        pthread_mutex_lock(&g_flip_mu);
+        g_flip_tail++;
+        pthread_cond_broadcast(&g_flip_cv);
+        pthread_mutex_unlock(&g_flip_mu);
+    }
+    return NULL;
+}
+
+static int vk_ps4_flip_async(void)
+{
+    if (g_flip_async < 0) {
+        const char *e = getenv("VK_PS4_SYNC_FLIP");
+        g_flip_async = !(e && e[0] == '1');
+        if (g_flip_async) {
+            pthread_t t;
+            pthread_attr_t a;
+            pthread_attr_init(&a);
+            pthread_attr_setstacksize(&a, 256 * 1024);
+            if (pthread_create(&t, &a, vk_ps4_flip_thread, NULL) != 0)
+                g_flip_async = 0;
+            pthread_attr_destroy(&a);
+        }
+    }
+    return g_flip_async;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 vk_ps4_AcquireNextImageKHR(VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout,
                            VkSemaphore semaphore, VkFence fence, uint32_t *pImageIndex) {
@@ -295,6 +366,37 @@ vk_ps4_AcquireNextImageKHR(VkDevice device, VkSwapchainKHR swapchain, uint64_t t
                  * a signaled fence — shouldn't happen, but handle it. */
                 acquired = sc->current_image;
             }
+        } else if (vk_ps4_flip_async()) {
+            /* Images come back as their flips complete. */
+            const uint64_t t0 = vk_ps4_now_ns();
+            while (acquired >= sc->image_count) {
+                for (uint32_t i = 0; i < sc->image_count; i++)
+                    if (!__atomic_load_n(&sc->image_in_flight[i], __ATOMIC_ACQUIRE)) {
+                        acquired = i;
+                        break;
+                    }
+                if (acquired >= sc->image_count) {
+                    if (vk_ps4_now_ns() - t0 > 50000000ull) {
+                        /* An image acquired and never presented (a caller
+                         * that gave up between the two) is never flipped:
+                         * once the queued flips are done, nothing still in
+                         * flight is the display's. */
+                        static unsigned said;
+                        pthread_mutex_lock(&g_flip_mu);
+                        while (g_flip_head != g_flip_tail)
+                            pthread_cond_wait(&g_flip_cv, &g_flip_mu);
+                        pthread_mutex_unlock(&g_flip_mu);
+                        vk_ps4_DeviceWaitIdle(device);
+                        for (uint32_t i = 0; i < sc->image_count; i++)
+                            __atomic_store_n(&sc->image_in_flight[i], false, __ATOMIC_RELEASE);
+                        if (said++ < 8)
+                            fprintf(stderr, "[vk-ps4] Acquire: no image back in 50 ms; reclaimed all\n");
+                        acquired = sc->current_image;
+                        break;
+                    }
+                    vk_ps4_sleep_us(100);
+                }
+            }
         } else {
             /* No fences to wait on (all semaphore-only sync).
              * Wait for all GPU work to complete before reusing the
@@ -358,6 +460,35 @@ vk_ps4_QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pPresentInfo) {
      * and set the buffer's VideoOut label to "displayed" while the GPU was
      * still queued to wait for that same label to clear (WaitUntilSafeFor
      * Rendering) -> the GPU hung on the second frame. */
+    if (vk_ps4_flip_async() && pPresentInfo->swapchainCount == 1
+        && pPresentInfo->waitSemaphoreCount <= 1) {
+        FlipReq r;
+        VkPs4Semaphore *sem = pPresentInfo->waitSemaphoreCount
+            ? (VkPs4Semaphore *)pPresentInfo->pWaitSemaphores[0] : NULL;
+        r.sc = (VkPs4Swapchain *)pPresentInfo->pSwapchains[0];
+        r.idx = pPresentInfo->pImageIndices[0];
+        r.label = NULL;
+        r.value = 0;
+        if (sem) {
+            if (!sem->signaled && sem->label) {
+                r.label = sem->label;
+                r.value = sem->signal_value;
+            }
+            sem->signaled = false;
+        }
+        if (r.sc && r.idx < r.sc->image_count) {
+            pthread_mutex_lock(&g_flip_mu);
+            while (g_flip_head - g_flip_tail >= 8)
+                pthread_cond_wait(&g_flip_cv, &g_flip_mu);
+            g_flipq[g_flip_head % 8] = r;
+            g_flip_head++;
+            pthread_cond_broadcast(&g_flip_cv);
+            pthread_mutex_unlock(&g_flip_mu);
+        }
+        sceGnmSubmitDone();
+        (void)q;
+        return VK_SUCCESS;
+    }
     for (uint32_t s = 0; s < pPresentInfo->waitSemaphoreCount; s++) {
         VkPs4Semaphore *sem = (VkPs4Semaphore *)pPresentInfo->pWaitSemaphores[s];
         if (!sem) continue;
@@ -427,10 +558,54 @@ vk_ps4_QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pPresentInfo) {
                     }
                 }
             }
-            GnmError flip_err = sceGnmVideoOutSubmitFlipAndWait(
-                &sc->video_out, image_index, (int64_t)sc->video_out.frame,
-                GNM_VIDEO_OUT_FLIP_VSYNC
-            );
+            static int flip_mode = -1;
+            if (flip_mode < 0) {
+                /* VK_PS4_FLIP_MODE: 1 waits for vsync (up to a frame on the
+                 * presenting thread); 2, the default, flips at the next
+                 * hsync -- it may tear, and returns at once. */
+                const char *e = getenv("VK_PS4_FLIP_MODE");
+                flip_mode = e && *e ? atoi(e) : 1;   /* 2 (hsync) showed nothing */
+            }
+            static int no_wait = -1;
+            if (no_wait < 0) {
+                /* VK_PS4_FLIP_WAIT=1: wait for every flip, as before. By
+                 * default a flip is submitted and not waited for; the
+                 * present waits only to queue a second flip behind one
+                 * still pending. With three images and at most one flip
+                 * pending, the image handed out next is never the one on
+                 * screen. The wait was up to a vblank on every present, on
+                 * the thread that feeds the GPU. */
+                const char *e = getenv("VK_PS4_FLIP_WAIT");
+                no_wait = !(e && e[0] == '1') && sc->image_count >= 3
+                          && sc->video_out.flipqueue;
+            }
+            GnmError flip_err;
+            if (no_wait) {
+                extern int32_t sceVideoOutSubmitFlip(int32_t, int32_t, uint32_t, int64_t);
+                extern int32_t sceKernelWaitEqueue(void *, void *, int32_t, int32_t *, void *);
+                static int pending;
+                if (pending >= 1) {
+                    uint8_t ev[64];
+                    int32_t out = 0;
+                    memset(ev, 0, sizeof ev);
+                    if (sceKernelWaitEqueue((void *)sc->video_out.flipqueue, ev, 1, &out, NULL) == 0 && out > 0)
+                        pending -= out > pending ? pending : out;
+                    else
+                        pending = 0;
+                }
+                flip_err = (GnmError)sceVideoOutSubmitFlip(sc->video_out.handle, (int32_t)image_index,
+                                                           (uint32_t)flip_mode,
+                                                           (int64_t)sc->video_out.frame);
+                if (flip_err == GNM_ERROR_OK) {
+                    pending++;
+                    sc->video_out.frame += 1;   /* as SubmitFlipAndWait counts it */
+                    sc->video_out.currentbuffer = (image_index + 1) % sc->video_out.numbuffers;
+                }
+            } else
+                flip_err = sceGnmVideoOutSubmitFlipAndWait(
+                    &sc->video_out, image_index, (int64_t)sc->video_out.frame,
+                    flip_mode
+                );
             if (flip_err != GNM_ERROR_OK)
                 vk_ps4_log("QueuePresent: SubmitFlip FAILED 0x%08x (img=%u handle=%d)",
                            (unsigned)flip_err, image_index, sc->video_out.handle);

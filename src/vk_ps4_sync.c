@@ -32,7 +32,7 @@ uint64_t vk_ps4_now_ns(void) {
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 #else
-    return sceKernelGetProcessTime() * 1000ULL;  /* us → ns */
+    return vk_ps4_now_us() * 1000ULL;  /* us → ns, TSC (vk_ps4_log.c) */
 #endif
 }
 

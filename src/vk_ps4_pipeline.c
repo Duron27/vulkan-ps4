@@ -1103,17 +1103,36 @@ static void vk_ps4_set_free_bindings(VkPs4DescriptorSet *set, const VkAllocation
     }
 }
 
-/* Return every live set of the pool to its free list (or the allocator). */
+/* Whether a freed set's binding arrays fit a new set of this layout: the
+ * same bindings, types and counts (a layout pointer alone could be a new
+ * layout at a freed one's address). */
+static bool vk_ps4_set_fits(const VkPs4DescriptorSet *set, const VkPs4DescriptorSetLayout *l) {
+    if (!l || set->layout != l || l->variable_descriptor_binding != UINT32_MAX
+        || set->binding_count != l->binding_count)
+        return false;
+    for (uint32_t b = 0; b < set->binding_count; b++)
+        if (set->bindings[b].type != l->bindings[b].descriptorType
+            || set->bindings[b].count != l->bindings[b].descriptorCount
+            || set->bindings[b].binding_number != l->bindings[b].binding)
+            return false;
+    return true;
+}
+
+/* Put a set on its pool's free list; its binding arrays stay with it. */
+static void vk_ps4_pool_push_free(VkPs4DescriptorPool *pool, VkPs4DescriptorSet *set) {
+    set->pool_prev = NULL;
+    set->pool_next = pool->free_head;
+    pool->free_head = set;
+    pool->free_count++;
+}
+
+/* Return every live set of the pool to its free list. */
 static void vk_ps4_pool_reclaim_live(VkPs4DescriptorPool *pool, const VkAllocationCallbacks *alloc) {
+    (void)alloc;
     VkPs4DescriptorSet *set = pool->live_head;
     while (set) {
         VkPs4DescriptorSet *next = set->pool_next;
-        vk_ps4_set_free_bindings(set, alloc);
-        set->pool_prev = set->pool_next = NULL;
-        if (pool->free_count < VK_PS4_MAX_POOLED_SETS)
-            pool->free_list[pool->free_count++] = set;
-        else
-            vk_ps4_free(alloc, set);
+        vk_ps4_pool_push_free(pool, set);
         set = next;
     }
     pool->live_head = NULL;
@@ -1145,8 +1164,11 @@ vk_ps4_DestroyDescriptorPool(VkDevice device, VkDescriptorPool descriptorPool, c
     const VkAllocationCallbacks *alloc = pAllocator ? pAllocator : &dev->allocator;
     vk_ps4_pool_reclaim_live(pool, &dev->allocator);
     /* Free all descriptor sets in the free list */
-    for (uint32_t i = 0; i < pool->free_count; i++) {
-        if (pool->free_list[i]) vk_ps4_free(alloc, pool->free_list[i]);
+    while (pool->free_head) {
+        VkPs4DescriptorSet *set = pool->free_head;
+        pool->free_head = set->pool_next;
+        vk_ps4_set_free_bindings(set, &dev->allocator);
+        vk_ps4_free(alloc, set);
     }
     pool->free_count = 0;
     vk_ps4_free(alloc, pool);
@@ -1181,12 +1203,28 @@ vk_ps4_AllocateDescriptorSets(VkDevice device, const VkDescriptorSetAllocateInfo
     for (uint32_t i = 0; i < pAllocateInfo->descriptorSetCount; i++) {
         VkPs4DescriptorSet *set = NULL;
 
-        /* Try to reuse from the pool's free list first */
-        if (pool && pool->free_count > 0) {
-            set = pool->free_list[--pool->free_count];
-            pool->free_list[pool->free_count] = NULL;
-            /* Clear the set for reuse */
-            memset(set, 0, sizeof(*set));
+        /* Try to reuse from the pool's free list first. With the same
+         * layout its binding arrays are kept (descriptors of a new set are
+         * undefined until written); otherwise they go and it starts clean. */
+        bool keep = false;
+        if (pool && pool->free_head) {
+            set = pool->free_head;
+            pool->free_head = set->pool_next;
+            pool->free_count--;
+            keep = vk_ps4_set_fits(set, (VkPs4DescriptorSetLayout *)pAllocateInfo->pSetLayouts[i]);
+            if (!keep) {
+                vk_ps4_set_free_bindings(set, alloc);
+                memset(set, 0, sizeof(*set));
+            } else {
+                /* As a fresh set: a descriptor never written reads as
+                 * zero (a null resource), never as the last user's. */
+                for (uint32_t b = 0; b < set->binding_count; b++) {
+                    VkPs4DescriptorBinding *db = &set->bindings[b];
+                    if (db->buffers) memset(db->buffers, 0, db->count * sizeof(GnmBuffer));
+                    if (db->textures) memset(db->textures, 0, db->count * sizeof(GnmTexture));
+                    if (db->samplers) memset(db->samplers, 0, db->count * sizeof(GnmSampler));
+                }
+            }
         }
 
         if (!set) {
@@ -1207,7 +1245,7 @@ vk_ps4_AllocateDescriptorSets(VkDevice device, const VkDescriptorSetAllocateInfo
         set->variable_descriptor_count = 0;
 
         /* Initialize bindings from the layout */
-        if (set->layout && set->layout->binding_count <= VK_PS4_MAX_DESCRIPTOR_BINDINGS) {
+        if (!keep && set->layout && set->layout->binding_count <= VK_PS4_MAX_DESCRIPTOR_BINDINGS) {
             set->binding_count = set->layout->binding_count;
             for (uint32_t b = 0; b < set->binding_count; b++) {
                 set->bindings[b].type = set->layout->bindings[b].descriptorType;
@@ -1253,11 +1291,11 @@ vk_ps4_FreeDescriptorSets(VkDevice device, VkDescriptorPool descriptorPool,
         if (!pDescriptorSets[i]) continue;
         VkPs4DescriptorSet *set = (VkPs4DescriptorSet *)pDescriptorSets[i];
         vk_ps4_set_unlink(set);
-        vk_ps4_set_free_bindings(set, alloc);
-        /* Add to the pool's free list for reuse, or free if pool is full */
-        if (pool && pool->free_count < VK_PS4_MAX_POOLED_SETS) {
-            pool->free_list[pool->free_count++] = set;
+        /* Kept whole on the pool's free list for reuse */
+        if (pool) {
+            vk_ps4_pool_push_free(pool, set);
         } else {
+            vk_ps4_set_free_bindings(set, alloc);
             vk_ps4_free(alloc, set);
         }
         if (pool) pool->sets_freed++;

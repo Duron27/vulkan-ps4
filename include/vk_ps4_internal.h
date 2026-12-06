@@ -600,8 +600,11 @@ struct VkPs4DescriptorPool {
      * apps that frequently allocate/free descriptor sets. */
     uint32_t sets_allocated;
     uint32_t sets_freed;
-#define VK_PS4_MAX_POOLED_SETS 256
-    VkPs4DescriptorSet *free_list[VK_PS4_MAX_POOLED_SETS];
+    /* Freed and reset sets, linked through pool_next, kept whole: a set
+     * reused with the same layout keeps its binding arrays, so a title
+     * allocating a set per draw and resetting the pool per frame (thousands
+     * a frame) does no allocator work once warm. */
+    VkPs4DescriptorSet *free_head;
     uint32_t free_count;
     /* Every set currently allocated from this pool, so Reset/Destroy can
      * reclaim sets the app never frees individually (bgfx resets per frame). */

@@ -29,7 +29,20 @@ int vk_ps4_debug_enabled;
 /* Get monotonic time in microseconds */
 static uint64_t get_time_us(void) {
 #ifdef __ORBIS__
-    return (uint64_t)sceKernelGetProcessTime();
+    /* Not sceKernelGetProcessTime: a system call, and VK_PS4_PROF reads this
+     * twice in every profiled entry point -- tens of thousands of times a
+     * frame for an emulator drawing a thousand batches, a fifth of its
+     * render thread. The invariant TSC is a user-mode read. */
+    extern uint64_t sceKernelGetTscFrequency(void);
+    static uint64_t per_us;
+    uint32_t lo, hi;
+    if (!per_us) {
+        per_us = sceKernelGetTscFrequency() / 1000000u;
+        if (!per_us)
+            return (uint64_t)sceKernelGetProcessTime();
+    }
+    __asm__ __volatile__("rdtsc" : "=a"(lo), "=d"(hi));
+    return (((uint64_t)hi << 32) | lo) / per_us;
 #else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
