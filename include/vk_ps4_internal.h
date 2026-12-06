@@ -240,7 +240,8 @@ struct VkPs4CommandBuffer {
     /* GNM command buffer — the actual PM4 packet storage */
     GnmCommandBuffer gnm_cmd;
     bool dma_dirty;            /* CP DMA wrote memory since the last cache invalidate */
-    float depth_clear;         /* last DB_DEPTH_CLEAR value, for vk_ps4_clear_depth_draw */
+    float depth_clear;
+    uint32_t stencil_clear;    /* last DB_STENCIL_CLEAR value, for vk_ps4_clear_depth_draw */         /* last DB_DEPTH_CLEAR value, for vk_ps4_clear_depth_draw */
     bool has_dyn_viewport;     /* dyn_viewport holds the last CmdSetViewport(0) */
     VkViewport dyn_viewport;   /* re-emitted after a clear draw overwrites it */
     uint32_t *pm4_buffer;      /* backing store (lazily allocated on BeginCommandBuffer) */

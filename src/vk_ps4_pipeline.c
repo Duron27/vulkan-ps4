@@ -293,17 +293,22 @@ vk_ps4_CreateGraphicsPipelines(VkDevice device, VkPipelineCache pipelineCache,
                         S_02842C_STENCILZFAIL_BF(vk_stencil_op_to_pm4(ds->back.depthFailOp));
                 }
 
-                /* Pre-compute DB_STENCILREFMASK (front) */
+                /* Pre-compute DB_STENCILREFMASK (front). STENCILOPVAL is
+                 * what the ADD/SUB (increment/decrement) ops add: 1, as
+                 * RADV. Left 0, increments did nothing, and Morrowind's
+                 * stencil shadow volumes never marked a pixel. */
                 pipe->stencil_refmask =
                     S_028430_STENCILTESTVAL(ds->front.reference) |
                     S_028430_STENCILMASK(ds->front.compareMask) |
-                    S_028430_STENCILWRITEMASK(ds->front.writeMask);
+                    S_028430_STENCILWRITEMASK(ds->front.writeMask) |
+                    S_028430_STENCILOPVAL(1);
 
                 /* Pre-compute DB_STENCILREFMASK_BF (back) */
                 pipe->stencil_refmask_bf =
                     S_028434_STENCILTESTVAL_BF(ds->back.reference) |
                     S_028434_STENCILMASK_BF(ds->back.compareMask) |
-                    S_028434_STENCILWRITEMASK_BF(ds->back.writeMask);
+                    S_028434_STENCILWRITEMASK_BF(ds->back.writeMask) |
+                    S_028434_STENCILOPVAL_BF(1);
             }
         }
         if (ci->pViewportState) {
