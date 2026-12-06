@@ -1,3 +1,4 @@
+#include <stdio.h>
 /*
  * vk_ps4_pipeline.c — VkPipeline implementation.
  *
@@ -468,6 +469,17 @@ vk_ps4_CreateGraphicsPipelines(VkDevice device, VkPipelineCache pipelineCache,
                 case VK_SHADER_STAGE_FRAGMENT_BIT: {
                     const GnmPsShader *ps = (const GnmPsShader *)metadata.stage;
                     pipe->ps_regs = ps->registers;
+                    {   /* diagnostic: does psbc mark a depth export? */
+                        static unsigned nlog;
+                        if (nlog < 64) {
+                            nlog++;
+                            fprintf(stderr, "[vk-ps4] ps %u: zfmt 0x%x dbsc 0x%08x colfmt 0x%x ena 0x%x\n",
+                                    nlog, ps->registers.spishaderzformat,
+                                    ps->registers.dbshadercontrol,
+                                    ps->registers.spishadercolformat,
+                                    ps->registers.spipsinputena);
+                        }
+                    }
                     if (metadata.shadercode) {
                         sceGnmPsRegsSetAddress(&pipe->ps_regs,
                             (void *)metadata.shadercode);

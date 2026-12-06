@@ -452,7 +452,12 @@ static void vk_ps4_clear_color(VkPs4CommandBuffer *cmd,
  * Triggers the GCN lazy clear by doing a draw that accesses depth.
  * Temporarily enables depth write to guarantee the lazy clear fires,
  * even if the currently bound pipeline has depth disabled. */
-static void vk_ps4_clear_depth_draw(GnmCommandBuffer *cmd, uint32_t w, uint32_t h) {
+static void vk_ps4_set_depth_clear(VkPs4CommandBuffer *cmd, float depth) {
+    cmd->depth_clear = depth;
+    sceGnmDrawCmdSetDepthClearValue(&cmd->gnm_cmd, depth);
+}
+
+static void vk_ps4_clear_depth_draw(GnmCommandBuffer *cmd, bool depth, uint32_t w, uint32_t h) {
     /* Set a fullscreen viewport covering the depth target (the viewport
      * register defaults to 0x0 on a fresh command buffer, which otherwise
      * collapses the clear triangle to 0 pixels) and disable culling. */
@@ -462,10 +467,15 @@ static void vk_ps4_clear_depth_draw(GnmCommandBuffer *cmd, uint32_t w, uint32_t 
         vp_info.dmax = 1.0f;
         vp_info.scale[0] = (float)w * 0.5f;
         vp_info.scale[1] = (float)h * 0.5f;
-        vp_info.scale[2] = 0.5f;
+        /* z scale 0, offset the clear value: the draw's own depth is the
+         * clear value. Without HTILE the DB does not always store
+         * DB_DEPTH_CLEAR for a DEPTH_CLEAR_ENABLE draw: it wrote the
+         * rasterised z, and Morrowind's first-person player, drawn after
+         * a mid-frame depth clear, failed every test. */
+        vp_info.scale[2] = 0.0f;
         vp_info.offset[0] = (float)w * 0.5f;
         vp_info.offset[1] = (float)h * 0.5f;
-        vp_info.offset[2] = 0.5f;
+        vp_info.offset[2] = vk_ps4_cmd_from_gnm(cmd)->depth_clear;
         sceGnmDrawCmdSetViewport(cmd, 0, &vp_info);
         sceGnmDrawCmdSetScreenScissor(cmd, 0, 0, w, h);
     }
@@ -477,7 +487,7 @@ static void vk_ps4_clear_depth_draw(GnmCommandBuffer *cmd, uint32_t w, uint32_t 
     GnmDepthStencilControl ds_write;
     memset(&ds_write, 0, sizeof(ds_write));
     ds_write.depthenable = 1;
-    ds_write.zwrite = 1;
+    ds_write.zwrite = depth ? 1 : 0;   /* a stencil-only clear keeps depth */
     ds_write.zfunc = GNM_DEPTH_COMPARE_ALWAYS;
     ds_write.stencilenable = 0;
     ds_write.depthboundsenable = 0;
@@ -592,6 +602,11 @@ VKAPI_ATTR void VKAPI_CALL vk_ps4_CmdSetScissor(VkCommandBuffer, uint32_t, uint3
 static void vk_ps4_emit_static_viewport(VkPs4CommandBuffer *cmd, const VkPs4Pipeline *pipe) {
     if (pipe->has_static_viewport)
         vk_ps4_CmdSetViewport((VkCommandBuffer)cmd, 0, 1, &pipe->static_viewport);
+    else if (cmd->has_dyn_viewport) {
+        /* Dynamic viewport: a clear draw set its own; put the app's back. */
+        VkViewport vp = cmd->dyn_viewport;
+        vk_ps4_CmdSetViewport((VkCommandBuffer)cmd, 0, 1, &vp);
+    }
     if (pipe->has_static_scissor)
         vk_ps4_CmdSetScissor((VkCommandBuffer)cmd, 0, 1, &pipe->static_scissor);
 }
@@ -1014,6 +1029,7 @@ vk_ps4_BeginCommandBuffer(VkCommandBuffer commandBuffer, const VkCommandBufferBe
     }
 
     cmd->is_recording = true;
+    cmd->has_dyn_viewport = false;
     cmd->is_begin = true;
     cmd->pm4_used = (uint32_t)(cmd->gnm_cmd.cmdptr - cmd->gnm_cmd.beginptr);
     /* Reset all tracking state */
@@ -1305,11 +1321,21 @@ vk_ps4_CmdSetViewport(VkCommandBuffer commandBuffer, uint32_t firstViewport, uin
          * GNM viewport: scale = half-dimension, offset = center */
         vp_info.scale[0] = vp->width * 0.5f;
         vp_info.scale[1] = vp->height * 0.5f;
-        vp_info.scale[2] = (vp->maxDepth - vp->minDepth) * 0.5f;
+        /* Vulkan clip-space z is already 0..1 (PA_CL_CLIP_CNTL
+         * DX_CLIP_SPACE_DEF, see vk_ps4_emit_raster_state): window z =
+         * z * (max - min) + min. The OpenGL form, scale (max-min)/2 and
+         * offset (max+min)/2, put every draw at 0.5..1 while shaders that
+         * write gl_FragDepth stored 0..1: Morrowind's W-buffered world
+         * (FragDepth, near 0) hid the player drawn without it. */
+        vp_info.scale[2] = vp->maxDepth - vp->minDepth;
         vp_info.offset[0] = vp->x + vp->width * 0.5f;
         vp_info.offset[1] = vp->y + vp->height * 0.5f;
-        vp_info.offset[2] = (vp->maxDepth + vp->minDepth) * 0.5f;
+        vp_info.offset[2] = vp->minDepth;
         sceGnmDrawCmdSetViewport(&cmd->gnm_cmd, firstViewport + i, &vp_info);
+        if (firstViewport + i == 0) {
+            cmd->dyn_viewport = *vp;
+            cmd->has_dyn_viewport = true;
+        }
     }
 }
 
@@ -1621,6 +1647,26 @@ static void vk_ps4_emit_raster_state(VkPs4CommandBuffer *cmd, const VkPs4Pipelin
         if (rs->depthBiasEnable) v |= (1u << 11) | (1u << 12);
     }
     vk_ps4_emit_context_reg(&cmd->gnm_cmd, 0x28814, v);
+    /* PA_CL_CLIP_CNTL: Vulkan clips z to 0..w (DX_CLIP_SPACE_DEF), as
+     * RADV; never written before, so the GL -w..w range applied. Depth
+     * clamp turns the z planes off. */
+    {
+        bool clamp = have_rs && rs->depthClampEnable;
+        vk_ps4_emit_context_reg(&cmd->gnm_cmd, R_028810_PA_CL_CLIP_CNTL,
+            S_028810_DX_CLIP_SPACE_DEF(1) |
+            S_028810_DX_LINEAR_ATTR_CLIP_ENA(1) |
+            S_028810_ZCLIP_NEAR_DISABLE(clamp) |
+            S_028810_ZCLIP_FAR_DISABLE(clamp) |
+            S_028810_DX_RASTERIZATION_KILL(have_rs && rs->rasterizerDiscardEnable));
+    }
+    /* PA_CL_VTE_CNTL: never written, so whatever the system left there.
+     * RADV's value: x/y/z scaled and offset by the viewport, x/y/z divided
+     * by w, 1/w passed on (VTX_W0_FMT). */
+    vk_ps4_emit_context_reg(&cmd->gnm_cmd, R_028818_PA_CL_VTE_CNTL,
+        S_028818_VPORT_X_SCALE_ENA(1) | S_028818_VPORT_X_OFFSET_ENA(1) |
+        S_028818_VPORT_Y_SCALE_ENA(1) | S_028818_VPORT_Y_OFFSET_ENA(1) |
+        S_028818_VPORT_Z_SCALE_ENA(1) | S_028818_VPORT_Z_OFFSET_ENA(1) |
+        S_028818_VTX_W0_FMT(1));
     /* Lines and points: CLEAR_STATE leaves these 0, which rasterizes
      * nothing.  Point size 1px (12.4 half-size = 8) with gl_PointSize
      * export allowed up to the max, same as RADV. */
@@ -2594,7 +2640,7 @@ vk_ps4_CmdBeginRenderPass(VkCommandBuffer commandBuffer, const VkRenderPassBegin
                 bool has_stencil = vk_format_has_stencil(ds_fmt);
 
                 if (has_depth) {
-                    sceGnmDrawCmdSetDepthClearValue(&cmd->gnm_cmd, ds->depth);
+                    vk_ps4_set_depth_clear(cmd, ds->depth);
                 }
                 if (has_stencil) {
                     vk_ps4_emit_context_reg(&cmd->gnm_cmd,
@@ -2609,7 +2655,7 @@ vk_ps4_CmdBeginRenderPass(VkCommandBuffer commandBuffer, const VkRenderPassBegin
                 sceGnmDrawCmdSetDbRenderControl(&cmd->gnm_cmd, &db_ctrl);
 
                 /* Trigger the lazy clear with a fullscreen draw. */
-                vk_ps4_clear_depth_draw(&cmd->gnm_cmd,
+                vk_ps4_clear_depth_draw(&cmd->gnm_cmd, has_depth,
                     view->image->create_info.extent.width,
                     view->image->create_info.extent.height);
 
@@ -2744,7 +2790,7 @@ vk_ps4_CmdNextSubpass(VkCommandBuffer commandBuffer, VkSubpassContents contents)
                         bool has_depth = vk_format_has_depth(ds_fmt);
                         bool has_stencil = vk_format_has_stencil(ds_fmt);
                         if (has_depth)
-                            sceGnmDrawCmdSetDepthClearValue(&cmd->gnm_cmd, ds->depth);
+                            vk_ps4_set_depth_clear(cmd, ds->depth);
                         if (has_stencil)
                             vk_ps4_emit_context_reg(&cmd->gnm_cmd,
                                 R_028028_DB_STENCIL_CLEAR, S_028028_CLEAR(ds->stencil));
@@ -2753,7 +2799,7 @@ vk_ps4_CmdNextSubpass(VkCommandBuffer commandBuffer, VkSubpassContents contents)
                         db_ctrl.depthclearenable = has_depth ? 1 : 0;
                         db_ctrl.stencilclearenable = has_stencil ? 1 : 0;
                         sceGnmDrawCmdSetDbRenderControl(&cmd->gnm_cmd, &db_ctrl);
-                        vk_ps4_clear_depth_draw(&cmd->gnm_cmd,
+                        vk_ps4_clear_depth_draw(&cmd->gnm_cmd, has_depth,
                             view->image->create_info.extent.width,
                             view->image->create_info.extent.height);
                     }
@@ -2778,7 +2824,7 @@ vk_ps4_CmdNextSubpass(VkCommandBuffer commandBuffer, VkSubpassContents contents)
                         bool has_depth = vk_format_has_depth(ds_fmt);
                         bool has_stencil = vk_format_has_stencil(ds_fmt);
                         if (has_depth)
-                            sceGnmDrawCmdSetDepthClearValue(&cmd->gnm_cmd, ds->depth);
+                            vk_ps4_set_depth_clear(cmd, ds->depth);
                         if (has_stencil)
                             vk_ps4_emit_context_reg(&cmd->gnm_cmd,
                                 R_028028_DB_STENCIL_CLEAR, S_028028_CLEAR(ds->stencil));
@@ -2787,7 +2833,7 @@ vk_ps4_CmdNextSubpass(VkCommandBuffer commandBuffer, VkSubpassContents contents)
                         db_ctrl.depthclearenable = has_depth ? 1 : 0;
                         db_ctrl.stencilclearenable = has_stencil ? 1 : 0;
                         sceGnmDrawCmdSetDbRenderControl(&cmd->gnm_cmd, &db_ctrl);
-                        vk_ps4_clear_depth_draw(&cmd->gnm_cmd,
+                        vk_ps4_clear_depth_draw(&cmd->gnm_cmd, has_depth,
                             view->image->create_info.extent.width,
                             view->image->create_info.extent.height);
                     }
@@ -3034,7 +3080,7 @@ vk_ps4_CmdClearDepthStencilImage(VkCommandBuffer commandBuffer, VkImage image, V
 
     /* Set depth + stencil clear values and enable clear in DB_RENDER_CONTROL. */
     if (has_depth) {
-        sceGnmDrawCmdSetDepthClearValue(&cmd->gnm_cmd, pDepthStencil->depth);
+        vk_ps4_set_depth_clear(cmd, pDepthStencil->depth);
     }
     if (has_stencil) {
         vk_ps4_emit_context_reg(&cmd->gnm_cmd,
@@ -3053,7 +3099,7 @@ vk_ps4_CmdClearDepthStencilImage(VkCommandBuffer commandBuffer, VkImage image, V
         0, 0,
         img->create_info.extent.width,
         img->create_info.extent.height);
-    vk_ps4_clear_depth_draw(&cmd->gnm_cmd,
+    vk_ps4_clear_depth_draw(&cmd->gnm_cmd, has_depth,
         img->create_info.extent.width,
         img->create_info.extent.height);
 
@@ -3093,7 +3139,7 @@ vk_ps4_CmdClearAttachments(VkCommandBuffer commandBuffer, uint32_t attachmentCou
             bool has_stencil = (att->aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
 
             if (has_depth) {
-                sceGnmDrawCmdSetDepthClearValue(&cmd->gnm_cmd,
+                vk_ps4_set_depth_clear(cmd,
                     att->clearValue.depthStencil.depth);
             }
             if (has_stencil) {
@@ -3128,7 +3174,7 @@ vk_ps4_CmdClearAttachments(VkCommandBuffer commandBuffer, uint32_t attachmentCou
                     ? cmd->current_render_pass.framebuffer->height
                     : cmd->current_render_pass.render_area.offset.y +
                       cmd->current_render_pass.render_area.extent.height;
-                vk_ps4_clear_depth_draw(&cmd->gnm_cmd, cw, ch);
+                vk_ps4_clear_depth_draw(&cmd->gnm_cmd, has_depth, cw, ch);
             }
 
             /* Restore scissor to render area */
