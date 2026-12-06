@@ -66,8 +66,7 @@ vk_ps4_CreateInstance(
     phys->memory_properties.memoryTypes[VK_PS4_MEMORY_TYPE_ONION].propertyFlags =
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
         VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
-        VK_MEMORY_PROPERTY_HOST_CACHED_BIT |
-        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
     phys->memory_properties.memoryTypes[VK_PS4_MEMORY_TYPE_ONION].heapIndex = 0;
     phys->memory_properties.memoryTypes[VK_PS4_MEMORY_TYPE_GARLIC].propertyFlags =
         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |

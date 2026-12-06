@@ -1002,7 +1002,11 @@ static inline void vk_ps4_prof_end(VkPs4ProfScope *s) {
     vk_ps4_prof_us[s->b] += vk_ps4_now_us() - s->t0;
     vk_ps4_prof_calls[s->b]++;
 }
+#ifdef VK_PS4_ENABLE_PROF
 #define VK_PS4_PROF(bucket) \
     VkPs4ProfScope _vkps4_prof __attribute__((cleanup(vk_ps4_prof_end))) = { vk_ps4_now_us(), VK_PS4_PROF_##bucket }
+#else
+#define VK_PS4_PROF(bucket) ((void)0)
+#endif
 
 #endif /* VK_PS4_INTERNAL_H */

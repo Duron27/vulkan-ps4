@@ -43,6 +43,20 @@ vk_ps4_AllocateMemory(
     mem->mapped_offset = 0;
     mem->mapped_size = 0;
 
+    /* VK_EXT_external_memory_host: wrap memory the app already has mapped
+     * GPU-visible (the PS4 GPU uses the process's virtual addresses), no
+     * allocation, and nothing for vkFreeMemory to release. */
+    for (const VkBaseInStructure *n = (const VkBaseInStructure *)pAllocateInfo->pNext; n; n = n->pNext) {
+        if (n->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT) {
+            const VkImportMemoryHostPointerInfoEXT *h = (const VkImportMemoryHostPointerInfoEXT *)n;
+            mem->gnm_mem.mapped = h->pHostPointer;
+            mem->gnm_mem.size = mem->size;
+            mem->gnm_mem.allocated = false;
+            *pMemory = (VkDeviceMemory)mem;
+            return VK_SUCCESS;
+        }
+    }
+
     /* Map Vulkan memory type index to GNM memory type */
     int32_t gnm_memory_type;
     int32_t gnm_protection = GNM_PROT_CPU_GPU_RW;

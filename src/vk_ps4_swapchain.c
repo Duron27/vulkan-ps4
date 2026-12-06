@@ -236,7 +236,7 @@ static void *vk_ps4_flip_thread(void *arg)
         pthread_mutex_unlock(&g_flip_mu);
         if (r.label) {
             const uint64_t t0 = vk_ps4_now_ns();
-            while (*r.label != r.value) {
+            while ((int32_t)(*r.label - r.value) < 0) {
                 if (vk_ps4_now_ns() - t0 > 500000000ull) {
                     fprintf(stderr, "[vk-ps4] async flip: frame not done after 500 ms (label %u want %u), flipping\n",
                             (unsigned)*r.label, (unsigned)r.value);
